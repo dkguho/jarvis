@@ -1,0 +1,48 @@
+# গোপন API Key ও এনভায়রনমেন্ট (কখনোই GitHub-এ যাবে না)
+.env
+.env.local
+
+# Python ক্যাশ ও ভার্চুয়াল এনভায়রনমেন্ট
+__pycache__/
+*.py[cod]
+*$py.class
+venv/
+.venv/
+env/
+
+# সব ধরনের AI মডেল ফাইল ও ওয়েটস (বড় ফাইল বাদ)
+models/
+weights/
+checkpoints/
+huggingface/
+*.pt
+*.pth
+*.onnx
+*.bin
+*.safetensors
+*.tflite
+*.gguf
+*.ckpt
+*.h5
+*.pb
+*.engine
+*.weights
+
+# ব্যক্তিগত ডেটা, ডেটাবেজ, ক্যাশ ও লগ
+voice_cache/
+logs/
+data/
+JARVIS_Screenshots/
+*.db
+*.sqlite
+*.sqlite3
+*.mp3
+*.wav
+*.log
+routines.json
+
+# OS ও IDE ফাইল
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
