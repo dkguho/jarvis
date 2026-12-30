@@ -1,5 +1,6 @@
 import collections
 import os
+import queue
 import re
 import threading
 import time
@@ -12,8 +13,13 @@ import speech_recognition as sr
 
 BANGLISH_INITIAL_PROMPT = (
     "অন্তরা এবং জার্ভিস স্বাভাবিক বাংলা ও ইংরেজি মিশিয়ে কথা বলছে। "
-    "YouTube, Chrome, Gmail, WhatsApp, VS Code, Notepad, Media Player, "
-    "Downloads, Desktop, Documents, PDF, ChatGPT, CDP, git status, Hey Jarvis."
+    "Jarvis, Hey Jarvis, জার্ভিস, YouTube, Chrome, Gmail, WhatsApp, VS Code, "
+    "Notepad, Media Player, Downloads, Desktop, Documents, PDF, ChatGPT, CDP."
+)
+
+WAKE_INITIAL_PROMPT = (
+    "Jarvis, Hey Jarvis, জার্ভিস, এই জার্ভিস, ও জার্ভিস, শোনো জার্ভিস, "
+    "জার্ভিস ক্রোম খোলো, জার্ভিস কেমন আছো, Jarvis open Chrome."
 )
 
 # Whisper ছোট বা নীরব ক্লিপে প্রায়ই যেসব ভুয়া টেক্সট বানায়
@@ -27,6 +33,55 @@ WHISPER_HALLUCINATIONS = {
 
 WRONG_INDIC_LANGS = {"hi", "ur", "as", "ne", "pa", "mr", "sd", "ps"}
 NON_BANGLA_SCRIPT_RE = re.compile(r"[\u0900-\u097F\u0600-\u06FF]")
+
+# বাংলা ও ইংরেজি উচ্চারণে "জার্ভিস / Jarvis" ধরার প্যাটার্ন
+_WAKE_PREFIX = r"(?:(?:hey|hi|hello|ok|okay|yo|oye|oi|listen|এই|হেই|হ্যালো|ওই|ও|শোনো|শুনো|শুনছো|ওকে|সেই|আরে)\s+){0,2}"
+_WAKE_WORD = (
+    r"(?:jarvis|jarvish|jarves|jarvus|jarviss|jervis|garvis|charvis|darvis|"
+    r"জার্ভিস|জারভিস|জার্ভিশ|জারভিশ|জার্বিস|জার্বেস|যার্ভিস|যারভিস|চার্ভিস|চারভিস|জাভিস)"
+)
+WAKE_START_RE = re.compile(
+    rf"^\s*{_WAKE_PREFIX}{_WAKE_WORD}(?:[\s,।!?:\-–—]+(.*))?$",
+    flags=re.IGNORECASE,
+)
+WAKE_ANYWHERE_SHORT_RE = re.compile(rf"(?:^|\s){_WAKE_WORD}(?:[\s,।!?:\-–—]|$)", flags=re.IGNORECASE)
+
+
+def extract_wake_command(text: str) -> tuple[bool, str]:
+    """
+    বাক্যের শুরুতে (বা ছোট বাক্যে) 'Jarvis / জার্ভিস' আছে কি না চেক করে।
+    রিটার্ন: (matched: bool, remaining_command: str)
+    - শুধু 'জার্ভিস' বা 'এই জার্ভিস' বললে -> (True, "")
+    - 'জার্ভিস ক্রোম খোলো' বললে -> (True, "ক্রোম খোলো")
+    """
+    clean = re.sub(r"\s+", " ", (text or "").strip())
+    if not clean:
+        return False, ""
+
+    m = WAKE_START_RE.match(clean)
+    if m:
+        rest = (m.group(1) or "").strip(" ,।!?-:–—")
+        if rest.lower() in ("", "জি", "হ্যালো", "hello", "hi", "hey", "শোনো", "শুনছো", "listen", "are you there"):
+            return True, ""
+        return True, rest
+
+    # ছোট ডাকে (যেমন "এই যে জার্ভিস" বা "শুনছো নাকি জার্ভিস") ওয়েক-ওয়ার্ড শেষে থাকলেও ধরবে
+    words = clean.split()
+    if len(words) <= 4 and WAKE_ANYWHERE_SHORT_RE.search(clean):
+        cleaned_rest = WAKE_ANYWHERE_SHORT_RE.sub(" ", clean).strip(" ,।!?-:–—")
+        filler = {"এই", "হেই", "ওই", "হ্যালো", "শোনো", "শুনো", "শুনছো", "যে", "আরে", "hey", "hi", "hello", "ok", "okay"}
+        rem_words = [w for w in cleaned_rest.split() if w.lower() not in filler]
+        return True, (" ".join(rem_words) if len(rem_words) >= 2 else "")
+
+    return False, ""
+
+
+def strip_leading_wake_word(text: str) -> str:
+    """TALK বাটন চেপে 'জার্ভিস ক্রোম খোলো' বললেও শুরু থেকে 'জার্ভিস' বাদ দিয়ে ক্লিন কমান্ড দেয়।"""
+    matched, rest = extract_wake_command(text)
+    if matched and rest:
+        return rest
+    return (text or "").strip()
 
 
 def _register_windows_cuda_dlls():
@@ -94,7 +149,7 @@ def _is_hallucination(text: str, duration_sec: float) -> bool:
 
 
 class VoiceEngine:
-    """হ্যান্ডস-ফ্রি ওয়েক-ওয়ার্ড + প্রি-রোল অ্যাডাপ্টিভ VAD + RTX 4070 হাইব্রিড STT ইঞ্জিন।"""
+    """ডুয়াল হ্যান্ডস-ফ্রি ওয়েক-ওয়ার্ড ('জার্ভিস' + 'Hey Jarvis') + প্রি-রোল অ্যাডাপ্টিভ VAD + হাইব্রিড STT।"""
 
     def __init__(
         self,
@@ -105,24 +160,30 @@ class VoiceEngine:
         is_busy_cb,
     ):
         self.base_dir = base_dir
-        self.on_wake = on_wake
+        self.on_wake = on_wake  # callable(inline_cmd: str)
         self.on_wake_status = on_wake_status
         self.on_mic_level = on_mic_level
         self.is_busy_cb = is_busy_cb
 
         self.stt_lang = os.environ.get("STT_LANG", "bn-BD").strip()
-        # hybrid = RTX 4070 Faster-Whisper (প্রধান) + Google STT (স্বয়ংক্রিয় ব্যাকআপ)
         self.stt_engine = os.environ.get("STT_ENGINE", "hybrid").strip().lower()
-        self.whisper_model_name = os.environ.get("WHISPER_MODEL", "large-v3-turbo").strip()
+        self.whisper_model_name = os.environ.get("WHISPER_MODEL", "medium").strip()
         self.whisper_lang = os.environ.get("WHISPER_LANG", "auto").strip().lower()
+        self.wake_whisper_enabled = os.environ.get("WAKE_WHISPER", "1").strip() != "0"
+
         try:
             self.base_threshold = float(os.environ.get("MIC_THRESHOLD", "0.012"))
         except ValueError:
             self.base_threshold = 0.012
         try:
-            self.wake_threshold = float(os.environ.get("WAKE_THRESHOLD", "0.52"))
+            # বাংলা উচ্চারণে Hey Jarvis আরও সহজে ধরার জন্য ডিফল্ট 0.38
+            self.wake_threshold = float(os.environ.get("WAKE_THRESHOLD", "0.38"))
         except ValueError:
-            self.wake_threshold = 0.52
+            self.wake_threshold = 0.38
+        try:
+            self.followup_timeout = float(os.environ.get("FOLLOWUP_WINDOW_SEC", "8.0"))
+        except ValueError:
+            self.followup_timeout = 8.0
 
         self.recognizer = sr.Recognizer()
         self.whisper_model = None
@@ -136,11 +197,14 @@ class VoiceEngine:
         self.wake_model = None
         self.yield_mic_event = threading.Event()
         self._last_wake_time = 0.0
+        self._wake_loop_started = False
+        self._wake_check_queue: queue.Queue = queue.Queue(maxsize=1)
 
-        # ব্যাকগ্রাউন্ডে ওয়েক-ওয়ার্ড ও RTX Faster-Whisper লোড (HUD চালু হতে দেরি হবে না)
-        threading.Thread(target=self._init_wake_engine, daemon=True).start()
-        if self.stt_engine in ("whisper", "hybrid"):
-            threading.Thread(target=self._init_whisper_lazy, daemon=True).start()
+        # ব্যাকগ্রাউন্ডে ওয়েক-ওয়ার্ড ও Faster-Whisper লোড
+        threading.Thread(target=self._wake_whisper_worker, daemon=True, name="JARVIS-WakeWhisper").start()
+        threading.Thread(target=self._init_wake_engine, daemon=True, name="JARVIS-WakeInit").start()
+        if self.stt_engine in ("whisper", "hybrid") or self.wake_whisper_enabled:
+            threading.Thread(target=self._init_whisper_lazy, daemon=True, name="JARVIS-WhisperInit").start()
 
     @property
     def active_stt_label(self) -> str:
@@ -158,17 +222,18 @@ class VoiceEngine:
         except Exception:
             return 16000
 
-    # ---- ১. হ্যান্ডস-ফ্রি "Hey Jarvis" ওয়েক-ওয়ার্ড ইঞ্জিন ----
+    # ---- ১. ডুয়াল ওয়েক-ওয়ার্ড ইঞ্জিন ("জার্ভিস" + "Hey Jarvis") ----
     def _init_wake_engine(self):
         if not self.wake_enabled:
             self.on_wake_status("OFF")
             return
+
+        self.on_wake_status("LOADING")
         try:
             import openwakeword
             from openwakeword.model import Model
             import openwakeword.utils
 
-            self.on_wake_status("LOADING")
             try:
                 openwakeword.utils.download_models(["hey_jarvis"])
             except Exception as dl_err:
@@ -178,21 +243,29 @@ class VoiceEngine:
                 self.wake_model = Model(wakeword_models=["hey_jarvis"], inference_framework="onnx")
             except Exception:
                 self.wake_model = Model(inference_framework="onnx")
+            print("[JARVIS WAKE] OpenWakeWord ('Hey Jarvis') loaded.")
+        except ImportError:
+            self.wake_model = None
+            print("[JARVIS WAKE] openwakeword পাওয়া যায়নি; শুধু Whisper 'জার্ভিস' ওয়েক-ওয়ার্ড চলবে।")
+        except Exception as e:
+            self.wake_model = None
+            print("[JARVIS WAKE] OpenWakeWord init warning:", e)
 
+        if self.wake_model is not None or self.wake_whisper_enabled:
             self.wake_available = True
             self.on_wake_status("ON")
-            print("[JARVIS WAKE] Hands-free 'Hey Jarvis' engine ONLINE.")
-            self._wake_monitor_loop()
-        except ImportError:
+            print("[JARVIS WAKE] Dual Hands-free ('Jarvis' / 'জার্ভিস' + 'Hey Jarvis') ONLINE.")
+            self._start_wake_loop_once()
+        else:
             self.wake_available = False
             self.wake_enabled = False
             self.on_wake_status("UNAVAILABLE")
-            print("[JARVIS WAKE] openwakeword ইনস্টল নেই। 'pip install openwakeword onnxruntime' চালাও।")
-        except Exception as e:
-            self.wake_available = False
-            self.wake_enabled = False
-            self.on_wake_status("OFF")
-            print("[JARVIS WAKE] Init error:", e)
+
+    def _start_wake_loop_once(self):
+        if self._wake_loop_started:
+            return
+        self._wake_loop_started = True
+        threading.Thread(target=self._wake_monitor_loop, daemon=True, name="JARVIS-WakeLoop").start()
 
     def set_wake_enabled(self, enabled: bool):
         if enabled and not self.wake_available:
@@ -206,6 +279,7 @@ class VoiceEngine:
         else:
             self.yield_mic_event.clear()
             self.on_wake_status("ON")
+            self._start_wake_loop_once()
 
     def toggle_wake(self) -> bool:
         self.set_wake_enabled(not self.wake_enabled)
@@ -218,6 +292,78 @@ class VoiceEngine:
     def release_mic_yield(self):
         self.yield_mic_event.clear()
 
+    def _fire_wake(self, inline_cmd: str = "", source: str = "wake"):
+        now = time.time()
+        if self.shutdown_flag or not self.wake_enabled or self.is_busy_cb():
+            return
+        if (now - self._last_wake_time) < 2.0:
+            return
+        self._last_wake_time = now
+        if self.wake_model is not None:
+            try:
+                self.wake_model.reset()
+            except Exception:
+                pass
+        print(f"[JARVIS WAKE TRIGGERED] src={source} | inline='{inline_cmd}'")
+        self.on_wake(inline_cmd)
+
+    def _enqueue_wake_snippet(self, audio_16k: np.ndarray):
+        try:
+            while not self._wake_check_queue.empty():
+                self._wake_check_queue.get_nowait()
+        except queue.Empty:
+            pass
+        try:
+            self._wake_check_queue.put_nowait(audio_16k)
+        except queue.Full:
+            pass
+
+    def _wake_whisper_worker(self):
+        """ব্যাকগ্রাউন্ডে ছোট ভয়েস ক্লিপে 'জার্ভিস / Jarvis' আছে কি না চেক করে (লোকাল Whisper)।"""
+        while not self.shutdown_flag:
+            try:
+                audio_16k = self._wake_check_queue.get(timeout=0.35)
+            except queue.Empty:
+                continue
+
+            if (
+                self.shutdown_flag
+                or not self.wake_enabled
+                or not self.wake_whisper_enabled
+                or self.yield_mic_event.is_set()
+                or self.is_busy_cb()
+                or self.whisper_model is None
+                or (time.time() - self._last_wake_time) < 2.0
+            ):
+                continue
+
+            try:
+                norm_a = normalize_audio(audio_16k)
+                dur = len(norm_a) / 16000.0
+                if dur < 0.30 or dur > 5.0:
+                    continue
+
+                with self.whisper_lock:
+                    segments, _ = self.whisper_model.transcribe(
+                        norm_a,
+                        beam_size=1,
+                        best_of=1,
+                        vad_filter=False,
+                        condition_on_previous_text=False,
+                        no_speech_threshold=0.65,
+                        initial_prompt=WAKE_INITIAL_PROMPT,
+                    )
+                    txt = " ".join(s.text.strip() for s in segments if s.text and s.text.strip()).strip()
+
+                if not txt or _is_hallucination(txt, dur):
+                    continue
+
+                matched, inline_cmd = extract_wake_command(txt)
+                if matched:
+                    self._fire_wake(inline_cmd=inline_cmd, source=f"whisper('{txt}')")
+            except Exception as e:
+                print(f"[WAKE WHISPER ERR] {str(e)[:110]}")
+
     def _wake_monitor_loop(self):
         frame_len = 1280  # openWakeWord-এর জন্য 16kHz-এ 80ms ফ্রেম
         while not self.shutdown_flag:
@@ -225,10 +371,19 @@ class VoiceEngine:
                 time.sleep(0.08)
                 continue
 
-            triggered = False
+            oww_triggered = False
             native_sr = self.get_native_samplerate()
             block_size = max(512, int(round(native_sr * 0.08)))
             pcm_buf = np.zeros(0, dtype=np.int16)
+
+            # লোকাল "জার্ভিস" স্নিপেট কালেক্টরের ভ্যারিয়েবল
+            ambient_rms = max(0.004, self.base_threshold * 0.65)
+            pre_roll: collections.deque[np.ndarray] = collections.deque(maxlen=4)
+            speech_chunks: list[np.ndarray] = []
+            in_speech = False
+            speech_frames = 0
+            silence_frames = 0
+            overflow_wait_silence = False
 
             with self.mic_lock:
                 if self.shutdown_flag or not self.wake_enabled or self.yield_mic_event.is_set() or self.is_busy_cb():
@@ -261,31 +416,75 @@ class VoiceEngine:
                             indata, _ = stream.read(block_size)
                             mono = indata[:, 0]
                             a16 = resample_to_16k(mono, native_sr)
-                            pcm16 = (np.clip(a16, -1.0, 1.0) * 32767.0).astype(np.int16)
-                            pcm_buf = np.concatenate([pcm_buf, pcm16])
+                            rms = float(np.sqrt(np.mean(a16 ** 2)))
 
-                            while len(pcm_buf) >= frame_len:
-                                chunk = pcm_buf[:frame_len]
-                                pcm_buf = pcm_buf[frame_len:]
-                                preds = self.wake_model.predict(chunk)
-                                score = 0.0
-                                for k, v in preds.items():
-                                    if "jarvis" in k.lower():
-                                        score = max(score, float(v))
-                                if score >= self.wake_threshold and (time.time() - self._last_wake_time) > 1.8:
-                                    self._last_wake_time = time.time()
-                                    self.wake_model.reset()
-                                    triggered = True
+                            # লেয়ার ১: OpenWakeWord ('Hey Jarvis')
+                            if self.wake_model is not None:
+                                pcm16 = (np.clip(a16, -1.0, 1.0) * 32767.0).astype(np.int16)
+                                pcm_buf = np.concatenate([pcm_buf, pcm16])
+                                while len(pcm_buf) >= frame_len:
+                                    chunk = pcm_buf[:frame_len]
+                                    pcm_buf = pcm_buf[frame_len:]
+                                    preds = self.wake_model.predict(chunk)
+                                    score = 0.0
+                                    for k, v in preds.items():
+                                        if "jarvis" in k.lower():
+                                            score = max(score, float(v))
+                                    if score >= self.wake_threshold and (time.time() - self._last_wake_time) > 2.0:
+                                        oww_triggered = True
+                                        break
+                                if oww_triggered:
                                     break
-                            if triggered:
-                                break
+
+                            # লেয়ার ২: Whisper স্নিপেট ('জার্ভিস' / 'Jarvis' এবং একটানা কমান্ড)
+                            if self.wake_whisper_enabled and self.whisper_model is not None:
+                                speech_thresh = min(max(self.base_threshold * 1.15, ambient_rms * 2.35), 0.055)
+                                if overflow_wait_silence:
+                                    if rms <= speech_thresh * 0.9:
+                                        silence_frames += 1
+                                        if silence_frames >= 5:
+                                            overflow_wait_silence = False
+                                            silence_frames = 0
+                                    else:
+                                        silence_frames = 0
+                                    continue
+
+                                if rms > speech_thresh:
+                                    if not in_speech:
+                                        in_speech = True
+                                        speech_chunks = list(pre_roll)
+                                        speech_frames = 0
+                                    speech_chunks.append(a16)
+                                    speech_frames += 1
+                                    silence_frames = 0
+
+                                    # ৫ সেকেন্ডের বেশি একটানা শব্দ (যেমন গান/মুভি) হলে উপেক্ষা করো
+                                    if len(speech_chunks) > 64:
+                                        in_speech = False
+                                        speech_chunks = []
+                                        overflow_wait_silence = True
+                                elif in_speech:
+                                    speech_chunks.append(a16)
+                                    silence_frames += 1
+                                    # ~০.৫৬ সেকেন্ড নীরবতা হলেই Whisper ওয়েক চেকারের কাছে পাঠাও
+                                    if silence_frames >= 7:
+                                        if speech_frames >= 3:
+                                            clip = np.concatenate(speech_chunks)
+                                            self._enqueue_wake_snippet(clip)
+                                        in_speech = False
+                                        speech_chunks = []
+                                        speech_frames = 0
+                                        silence_frames = 0
+                                else:
+                                    pre_roll.append(a16)
+                                    ambient_rms = min(max(0.93 * ambient_rms + 0.07 * rms, 0.003), 0.028)
                 except Exception as e:
                     print("[WAKE STREAM]", e)
                     time.sleep(0.5)
 
-            if triggered and not self.shutdown_flag:
-                self.on_wake()
-                time.sleep(0.35)
+            if oww_triggered and not self.shutdown_flag:
+                self._fire_wake(inline_cmd="", source="openWakeWord")
+                time.sleep(0.30)
 
     # ---- ২. প্রি-রোল ও অ্যাডাপ্টিভ থিংকিং-পজ VAD রেকর্ডিং ----
     def record_utterance(
@@ -296,13 +495,6 @@ class VoiceEngine:
         follow_up: bool = False,
         sfx_tail_delay: float = 0.22,
     ) -> tuple[np.ndarray | None, int, bool]:
-        """
-        রিটার্ন: (trimmed_audio_or_None, sample_rate, heard_any_speech)
-        - Wake/Followup চাইম শেষ হওয়ার পর নয়েজ ফ্লোর মাপে (ইকো গার্ড)
-        - কথা শুরুর আগের ০.৪৫ সেকেন্ড প্রি-রোল ধরে রাখে (প্রথম অক্ষর কাটে না)
-        - ভাবতে গিয়ে মাঝপথে থামলে ১.৭৫ সেকেন্ড পর্যন্ত অপেক্ষা করে
-        - শুরুর ও শেষের বাড়তি নীরবতা ছেঁটে ক্লিন অডিও STT-তে পাঠায়
-        """
         self.request_mic_yield()
         native_sr = self.get_native_samplerate()
         speech_chunks: list[np.ndarray] = []
@@ -310,7 +502,6 @@ class VoiceEngine:
         last_speech_chunk_idx = 0
 
         try:
-            # Wake বা Follow-up সাউন্ড এফেক্টের রেশ শেষ হওয়া পর্যন্ত সূক্ষ্ম বিরতি
             if sfx_tail_delay > 0:
                 end_wait = time.time() + sfx_tail_delay
                 while time.time() < end_wait:
@@ -323,7 +514,7 @@ class VoiceEngine:
                     return None, native_sr, False
 
                 block_size = max(256, int(round(native_sr * 0.03)))  # ~30ms ফ্রেম
-                pre_roll_maxlen = max(8, int(round(0.45 / 0.03)))    # কথা শুরুর আগে ০.৪৫ সেকেন্ড প্রি-রোল
+                pre_roll_maxlen = max(8, int(round(0.45 / 0.03)))    # ০.৪৫ সেকেন্ড প্রি-রোল
                 pre_roll: collections.deque[np.ndarray] = collections.deque(maxlen=pre_roll_maxlen)
 
                 noise_samples: list[float] = []
@@ -333,8 +524,8 @@ class VoiceEngine:
                 stream_open_time = time.time()
                 last_emit = 0.0
 
-                no_speech_timeout = 6.0 if follow_up else 11.0
-                max_duration = 15.0 if follow_up else 22.0
+                no_speech_timeout = self.followup_timeout if follow_up else 11.0
+                max_duration = 18.0 if follow_up else 24.0
 
                 def callback(indata, frames, time_info, status):
                     nonlocal heard_speech, silence_start, last_emit, dynamic_thresh
@@ -349,7 +540,6 @@ class VoiceEngine:
                     chunk_sec = len(mono) / max(1.0, float(native_sr))
                     rms = float(np.sqrt(np.mean(mono ** 2)))
 
-                    # প্রথম ০.২৮ সেকেন্ডে ঘরের ফ্যান/ব্যাকগ্রাউন্ড শব্দের মাত্রা মেপে নেওয়া
                     if elapsed < 0.28 and not heard_speech:
                         noise_samples.append(rms)
                         if len(noise_samples) >= 4:
@@ -373,9 +563,8 @@ class VoiceEngine:
                         speech_chunks.append(mono)
                         if silence_start is None:
                             silence_start = now
-                        # অ্যাডাপ্টিভ থিংকিং পজ: বাক্যের শুরুতে ভাবার জন্য একটু বেশি সময় দেয়
                         if follow_up:
-                            silence_limit = 1.35
+                            silence_limit = 1.45
                         else:
                             silence_limit = 1.75 if active_speech_sec < 1.4 else 1.50
                         if (now - silence_start) > silence_limit:
@@ -420,22 +609,20 @@ class VoiceEngine:
         if not speech_chunks or not heard_speech:
             return None, native_sr, False
 
-        # শেষের বাড়তি নীরবতা ছেঁটে ~০.৩০ সেকেন্ড স্বাভাবিক টেইল রাখা
         tail_chunks = max(6, int(round(0.30 / 0.03)))
         trimmed = speech_chunks[: min(len(speech_chunks), last_speech_chunk_idx + tail_chunks)]
         raw_audio = np.concatenate(trimmed)
         return raw_audio, native_sr, True
 
-    # ---- ৩. RTX 4070 VRAM-সেফ Faster-Whisper + Google হাইব্রিড STT ----
+    # ---- ৩. RTX GPU VRAM-সেফ Faster-Whisper + Google হাইব্রিড STT ----
     def _init_whisper_lazy(self):
         _register_windows_cuda_dlls()
         try:
             from faster_whisper import WhisperModel
         except ImportError:
-            print("[JARVIS STT] faster-whisper ইনস্টল নেই ('pip install faster-whisper'); আপাতত Google STT চলছে।")
+            print("[JARVIS STT] faster-whisper ইনস্টল নেই; আপাতত Google STT চলছে।")
             return
 
-        # RTX 4070-এ OmniParser-এর সাথে VRAM বাঁচাতে int8_float16 অগ্রাধিকার
         for compute in ("int8_float16", "float16"):
             try:
                 t0 = time.time()
@@ -509,14 +696,12 @@ class VoiceEngine:
         except Exception:
             pass
 
-        # অপশন ১: RTX 4070-এ Faster-Whisper (বাংলিশ + হিন্দি/উর্দু গার্ড + হ্যালুসিনেশন ফিল্টার)
         if self.stt_engine in ("whisper", "hybrid") and self.whisper_model is not None:
             try:
                 t0 = time.time()
                 forced = None if self.whisper_lang in ("", "auto") else self.whisper_lang
                 txt, det_lang = self._run_whisper_once(audio_16k, force_lang=forced)
 
-                # ছোট বাংলা বাক্য ভুল করে হিন্দি/উর্দু/অসমীয়া স্ক্রিপ্টে গেলে বাংলায় রি-ডিকোড
                 if forced is None and (
                     det_lang in WRONG_INDIC_LANGS or bool(NON_BANGLA_SCRIPT_RE.search(txt))
                 ):
@@ -533,9 +718,6 @@ class VoiceEngine:
             except Exception as e:
                 print(f"[JARVIS WHISPER ERR] {e}")
 
-            # শুধু 'whisper' মোডেও ব্যর্থ হলে নীরবে Google-এ ফলব্যাক, যাতে ইউজার আটকে না যায়
-
-        # অপশন ২: Google বাংলা + ইংরেজি STT (ফলব্যাক অথবা google মোড)
         txt = self._transcribe_google(raw_bytes)
         if txt:
             print(f"[JARVIS STT GOOGLE] dur={duration_sec:.1f}s | '{txt}'")

@@ -1,4 +1,5 @@
 import os
+import random
 import re
 import sys
 from pathlib import Path
@@ -61,17 +62,29 @@ import local_router
 import pc_agent
 from living_os import LivingOSEngine
 from sfx_engine import SFXEngine
-from voice_engine import VoiceEngine
+from voice_engine import VoiceEngine, strip_leading_wake_word
 
 VOICE_CACHE_DIR = BASE_DIR / "voice_cache"
 VOICE_CACHE_DIR.mkdir(exist_ok=True)
 OWNER_NAME = "AUNTORA"
 
-# কেবল সত্যিকারের প্রশ্ন বা অপশন চাওয়ার ক্ষেত্রেই অটো ফলো-আপ মাইক খুলবে (সাধারণ বাক্যে নয়)
+WAKE_ACK_PHRASES = (
+    "হ্যাঁ বলো!",
+    "জি, শুনছি।",
+    "বলো, কী লাগবে?",
+)
+
 FOLLOWUP_QUESTION_CUES = (
     "কোনটা", "কোনটি", "কোন নম্বর", "কোনটা চালাব", "কোনটা খুলব",
     "নাকি ", "বলো—", "বলবে কি", "জানতে চাও", "কিভাবে সাহায্য", "কীভাবে সাহায্য",
     "আর কিছু লাগবে", "অন্য ফাইল চাইলে", "কোন প্রোফাইল",
+)
+
+GOODBYE_PHRASES = (
+    "থামো", "ব্যাস", "ব্যাস আর কিছু না", "আর কিছু না", "কিছু না", "না কিছু না",
+    "চুপ থাকো", "এখন যাও", "ঠিক আছে যাও", "ধন্যবাদ", "ধন্যবাদ জার্ভিস", "থ্যাংক ইউ",
+    "বাই", "গুড বাই", "bye", "goodbye", "nothing", "nothing else", "that's all",
+    "stop listening", "no thanks", "thank you", "thanks",
 )
 
 
@@ -82,6 +95,14 @@ def should_auto_followup(spoken_text: str) -> bool:
     if "?" in t or "؟" in t:
         return True
     return any(cue in t for cue in FOLLOWUP_QUESTION_CUES)
+
+
+def is_goodbye_phrase(user_text: str) -> bool:
+    t = re.sub(r"[.,।!?]", "", (user_text or "").strip().lower())
+    t = re.sub(r"\s+", " ", t)
+    if not t or len(t.split()) > 5:
+        return False
+    return t in GOODBYE_PHRASES or any(t.startswith(p + " ") for p in ("ব্যাস", "আর কিছু না", "থামো", "stop listening"))
 
 
 def detect_gpu_label() -> str:
@@ -109,20 +130,25 @@ class JarvisEngine(QObject):
     subtitle_changed = Signal(str)
     route_badge_changed = Signal(str)
     wake_status_changed = Signal(str)
+    chat_mode_changed = Signal(bool)
     mic_level = Signal(float)
     confirm_requested = Signal(str)
     hide_hud_req = Signal()
     show_hud_req = Signal()
-    wake_triggered = Signal()
+    wake_triggered = Signal(str)
 
     def __init__(self):
         super().__init__()
         self.voice_name = os.environ.get("JARVIS_VOICE", "bn-BD-PradeepNeural").strip()
+        self.conversation_mode = os.environ.get("CONVERSATION_MODE", "1").strip() != "0"
+        self.wake_ack_voice = os.environ.get("WAKE_ACK_VOICE", "1").strip() != "0"
 
         self.session_lock = threading.Lock()
         self.session_id = 0
         self.is_listening = False
+        self.is_processing = False
         self.is_speaking = False
+        self._allow_followup = False
         self.active_finish_event = None
         self.active_abort_event = None
 
@@ -157,7 +183,7 @@ class JarvisEngine(QObject):
 
         self.voice = VoiceEngine(
             base_dir=BASE_DIR,
-            on_wake=lambda: self.wake_triggered.emit(),
+            on_wake=lambda cmd="": self.wake_triggered.emit(cmd or ""),
             on_wake_status=self.wake_status_changed.emit,
             on_mic_level=self.mic_level.emit,
             is_busy_cb=self._is_audio_busy,
@@ -166,7 +192,8 @@ class JarvisEngine(QObject):
 
         print(
             f"[JARVIS Mark XIII] .env: {ENV_PATH} | API Key: {self.brain.key_preview} "
-            f"| Model: {self.brain.model_name} | STT: {self.voice.stt_engine} ({self.voice.whisper_model_name}) | GPU: {GPU_LABEL}"
+            f"| Model: {self.brain.model_name} | STT: {self.voice.stt_engine} ({self.voice.whisper_model_name}) "
+            f"| ChatMode: {self.conversation_mode} | GPU: {GPU_LABEL}"
         )
 
         threading.Thread(target=self._tts_worker, daemon=True).start()
@@ -174,7 +201,7 @@ class JarvisEngine(QObject):
         self.living_os.start()
 
     def _is_audio_busy(self) -> bool:
-        return self.is_listening or self.is_speaking or not self.tts_queue.empty()
+        return self.is_listening or self.is_processing or self.is_speaking or not self.tts_queue.empty()
 
     def _cache_path(self, text: str) -> Path:
         key = hashlib.md5(f"{self.voice_name}:{text}".encode("utf-8")).hexdigest()[:14]
@@ -186,7 +213,13 @@ class JarvisEngine(QObject):
             pc_agent.discover_chrome_profiles()
         except Exception:
             pass
-        for phrase in ("নতুন ট্যাব খুলেছি।", "ট্যাবটি বন্ধ করেছি।", "নিচে স্ক্রল করেছি।"):
+        prewarm_phrases = (
+            *WAKE_ACK_PHRASES,
+            "ঠিক আছে, ডাকলেই চলে আসব।",
+            "নতুন ট্যাব খুলেছি।",
+            "ট্যাবটি বন্ধ করেছি।",
+        )
+        for phrase in prewarm_phrases:
             if self.shutdown_flag:
                 break
             p = self._cache_path(phrase)
@@ -198,7 +231,8 @@ class JarvisEngine(QObject):
                 except Exception:
                     break
         if not self.shutdown_flag:
-            self.subtitle_changed.emit("Mark XIII অনলাইন। বলো 'Hey Jarvis' অথবা TALK চাপো!")
+            self.chat_mode_changed.emit(self.conversation_mode)
+            self.subtitle_changed.emit("Mark XIII অনলাইন। শুধু 'জার্ভিস' বলো অথবা TALK চাপো!")
 
     def _is_current(self, sid: int, abort_ev: threading.Event | None = None) -> bool:
         if self.shutdown_flag:
@@ -246,6 +280,8 @@ class JarvisEngine(QObject):
             self.active_abort_event = None
             self.active_finish_event = None
             self.is_listening = False
+            self.is_processing = False
+            self._allow_followup = False
 
         self._stop_tts_only()
         self.confirm_result = False
@@ -256,16 +292,46 @@ class JarvisEngine(QObject):
         self.state_changed.emit("idle")
         if show_msg:
             self.sfx.play("cancel")
-            self.subtitle_changed.emit("বাতিল করা হয়েছে। 'Hey Jarvis' বলো বা TALK চাপো।")
+            self.subtitle_changed.emit("স্ট্যান্ডবাইয়ে আছি। ডাকতে চাইলে শুধু 'জার্ভিস' বলো।")
 
     def toggle_wake_word(self):
         enabled = self.voice.toggle_wake()
-        msg = "হ্যান্ডস-ফ্রি 'Hey Jarvis' চালু হয়েছে।" if enabled else "হ্যান্ডস-ফ্রি ওয়েক-ওয়ার্ড বন্ধ রাখা হয়েছে।"
+        msg = "হ্যান্ডস-ফ্রি 'জার্ভিস' ওয়েক-ওয়ার্ড চালু হয়েছে।" if enabled else "হ্যান্ডস-ফ্রি ওয়েক-ওয়ার্ড বন্ধ রাখা হয়েছে।"
         self.subtitle_changed.emit(msg)
 
-    def _handle_wake_trigger(self):
-        if self.is_listening or self.is_speaking:
+    def toggle_chat_mode(self):
+        self.conversation_mode = not self.conversation_mode
+        self.chat_mode_changed.emit(self.conversation_mode)
+        if self.conversation_mode:
+            self.subtitle_changed.emit("কন্টিনিউয়াস গসিপ ও টাস্ক মোড চালু—কাজের পর নিজেই শুনব!")
+        else:
+            self.subtitle_changed.emit("সিঙ্গেল কমান্ড মোড চালু—প্রতিবার 'জার্ভিস' বা TALK দিয়ে বলো।")
+
+    def _handle_wake_trigger(self, inline_cmd: str = ""):
+        if self._is_audio_busy():
             return
+        cmd = (inline_cmd or "").strip()
+        if cmd:
+            # ইউজার এক নিশ্বাসে "জার্ভিস ক্রোম খোলো" বললে সাথে সাথেই কাজ শুরু
+            self.stop_all(show_msg=False)
+            with self.session_lock:
+                my_sid = self.session_id
+                abort_ev = threading.Event()
+                self.active_abort_event = abort_ev
+                self.is_processing = True
+                self._allow_followup = True
+            self.cancel_speech_event.clear()
+            self.sfx.play("ack")
+            self.route_badge_changed.emit("WAKE ⚡")
+            self.subtitle_changed.emit(f"তুমি: {cmd}")
+            threading.Thread(
+                target=self._process_command,
+                args=(cmd, my_sid, abort_ev, False),
+                daemon=True,
+            ).start()
+            return
+
+        # শুধু "জার্ভিস" ডাকলে অ্যাটেনশন দিয়ে শুনবে
         self.start_listening(follow_up=False, from_wake=True)
 
     def toggle_listen(self):
@@ -289,11 +355,12 @@ class JarvisEngine(QObject):
             self.active_finish_event = finish_ev
             self.active_abort_event = abort_ev
             self.is_listening = True
+            self.is_processing = False
+            self._allow_followup = True
 
         self._stop_tts_only()
         self.cancel_speech_event.clear()
         self.confirm_requested.emit("")
-        self.sfx.play("followup" if follow_up else "wake")
 
         threading.Thread(
             target=self._record_and_respond,
@@ -304,6 +371,32 @@ class JarvisEngine(QObject):
     def quick_screen_check(self):
         self.handle_text_input("আমার স্ক্রিনে এখন কী আছে দেখে সংক্ষেপে বলো।")
 
+    def _play_cached_wake_ack(self, sid: int, abort_ev: threading.Event) -> bool:
+        """'জার্ভিস' ডাকলে ক্যাশ থেকে তাৎক্ষণিক 'হ্যাঁ বলো!' / 'জি, শুনছি।' বলে অ্যাটেনশন দেয়।"""
+        if not self.wake_ack_voice:
+            return False
+        cached_options = [p for p in WAKE_ACK_PHRASES if self._cache_path(p).exists()]
+        if not cached_options:
+            return False
+        phrase = random.choice(cached_options)
+        try:
+            mp3_bytes = self._cache_path(phrase).read_bytes()
+            if not mp3_bytes or not self._is_current(sid, abort_ev):
+                return False
+            self.subtitle_changed.emit(phrase)
+            self.state_changed.emit("speaking")
+            pygame.mixer.music.load(io.BytesIO(mp3_bytes), "mp3")
+            pygame.mixer.music.play()
+            while pygame.mixer.music.get_busy():
+                if not self._is_current(sid, abort_ev) or self.shutdown_flag:
+                    pygame.mixer.music.stop()
+                    return False
+                time.sleep(0.03)
+            pygame.mixer.music.unload()
+            return True
+        except Exception:
+            return False
+
     def _record_and_respond(
         self,
         sid: int,
@@ -312,20 +405,36 @@ class JarvisEngine(QObject):
         follow_up: bool,
         from_wake: bool,
     ):
-        self.state_changed.emit("listening")
-        self.route_badge_changed.emit("FOLLOW-UP 👂" if follow_up else ("WAKE ⚡" if from_wake else ""))
-        if follow_up:
-            self.subtitle_changed.emit("শুনছি অন্তরা... উত্তর বলো (বা চুপ থাকো)")
+        spoke_ack = False
+        if from_wake:
+            self.route_badge_changed.emit("WAKE ⚡")
+            spoke_ack = self._play_cached_wake_ack(sid, abort_ev)
+            if not self._is_current(sid, abort_ev):
+                with self.session_lock:
+                    if sid == self.session_id:
+                        self.is_listening = False
+                return
+            if not spoke_ack:
+                self.sfx.play("wake")
         else:
-            self.subtitle_changed.emit("বলো অন্তরা, শুনছি...")
+            self.sfx.play("followup" if follow_up else "wake")
+
+        self.state_changed.emit("listening")
+        if follow_up:
+            self.route_badge_changed.emit("CHAT 👂")
+            self.subtitle_changed.emit("শুনছি... আরও কিছু বলবে? (চুপ থাকলে স্ট্যান্ডবাই)")
+        else:
+            self.route_badge_changed.emit("WAKE ⚡" if from_wake else "")
+            self.subtitle_changed.emit("বলো, শুনছি...")
 
         try:
+            tail_delay = 0.28 if spoke_ack else (0.18 if follow_up else 0.24)
             raw_audio, native_sr, heard = self.voice.record_utterance(
                 is_current_cb=lambda: self._is_current(sid, abort_ev),
                 finish_ev=finish_ev,
                 abort_ev=abort_ev,
                 follow_up=follow_up,
-                sfx_tail_delay=(0.18 if follow_up else 0.24),
+                sfx_tail_delay=tail_delay,
             )
         except Exception as e:
             with self.session_lock:
@@ -344,35 +453,45 @@ class JarvisEngine(QObject):
             return
 
         if not heard or raw_audio is None or len(raw_audio) < native_sr * 0.20:
+            self._allow_followup = False
             self.state_changed.emit("idle")
             self.route_badge_changed.emit("")
-            if not follow_up:
-                self.subtitle_changed.emit("কোনো কথা শোনা যায়নি, আবার বলো অন্তরা।")
+            if follow_up:
+                self.subtitle_changed.emit("স্ট্যান্ডবাইয়ে আছি। ডাকতে চাইলে শুধু 'জার্ভিস' বলো।")
+            else:
+                self.subtitle_changed.emit("কোনো কথা শোনা যায়নি, আবার 'জার্ভিস' বলে বলো।")
             return
 
         self.sfx.play("ack")
+        self.is_processing = True
         self.state_changed.emit("thinking")
         self.subtitle_changed.emit("তোমার কথা বুঝতেছি...")
 
         try:
             user_text = self.voice.transcribe(raw_audio, native_sr)
         except Exception as e:
+            self.is_processing = False
             if self._is_current(sid, abort_ev):
                 self.state_changed.emit("idle")
                 self.subtitle_changed.emit(str(e)[:100])
             return
 
         if not self._is_current(sid, abort_ev):
+            self.is_processing = False
             return
         if not user_text:
+            self.is_processing = False
+            self._allow_followup = False
             self.state_changed.emit("idle")
             self.route_badge_changed.emit("")
-            if not follow_up:
+            if follow_up:
+                self.subtitle_changed.emit("স্ট্যান্ডবাইয়ে আছি। ডাকতে চাইলে শুধু 'জার্ভিস' বলো।")
+            else:
                 self.subtitle_changed.emit("কথাটা পরিষ্কার বোঝা যায়নি, আরেকবার বলো।")
             return
 
         self.subtitle_changed.emit(f"তুমি: {user_text}")
-        self._process_command(user_text, sid, abort_ev)
+        self._process_command(user_text, sid, abort_ev, from_followup=follow_up)
 
     def handle_text_input(self, text: str):
         text = text.strip()
@@ -383,8 +502,14 @@ class JarvisEngine(QObject):
             my_sid = self.session_id
             abort_ev = threading.Event()
             self.active_abort_event = abort_ev
+            self.is_processing = True
+            self._allow_followup = False  # টাইপ করে দিলে অযথা মাইক খুলবে না
         self.cancel_speech_event.clear()
-        threading.Thread(target=self._process_command, args=(text, my_sid, abort_ev), daemon=True).start()
+        threading.Thread(
+            target=self._process_command,
+            args=(text, my_sid, abort_ev, False),
+            daemon=True,
+        ).start()
 
     def _capture_screen_image(self):
         self.hide_hud_req.emit()
@@ -409,6 +534,7 @@ class JarvisEngine(QObject):
     def _speak_timer_alert(self, msg: str):
         with self.session_lock:
             sid = self.session_id
+            self._allow_followup = False
         self.cancel_speech_event.clear()
         self.tts_queue.put((sid, msg))
         self.tts_queue.put((sid, "__DONE__"))
@@ -418,6 +544,7 @@ class JarvisEngine(QObject):
             return False
         with self.session_lock:
             sid = self.session_id
+            self._allow_followup = False
         self.cancel_speech_event.clear()
         self.sfx.play("ack")
         self.route_badge_changed.emit(badge)
@@ -425,29 +552,48 @@ class JarvisEngine(QObject):
         self.tts_queue.put((sid, "__DONE__"))
         return True
 
-    def _process_command(self, user_text: str, sid: int, abort_ev: threading.Event):
-        if not self._is_current(sid, abort_ev):
-            return
-
-        handled, reply = local_router.route_local_command(
-            user_text,
-            on_timer_done=self._speak_timer_alert,
-            ask_confirm=lambda lbl: self._ask_user_confirmation(lbl, sid),
-            take_screenshot_cb=self._take_screenshot_action,
-        )
-        if handled:
+    def _process_command(
+        self,
+        user_text: str,
+        sid: int,
+        abort_ev: threading.Event,
+        from_followup: bool = False,
+    ):
+        try:
             if not self._is_current(sid, abort_ev):
                 return
-            self.route_badge_changed.emit("LOCAL ⚡")
-            if reply:
-                self.tts_queue.put((sid, reply))
-                self.tts_queue.put((sid, "__DONE__"))
-            else:
-                self.state_changed.emit("idle")
-            return
 
-        self.route_badge_changed.emit("AI PLAN 🧠")
-        self.brain.run_plan(user_text, sid, abort_ev)
+            cleaned_text = strip_leading_wake_word(user_text)
+
+            # ফলো-আপ/চ্যাট মোডে ইউজার বিদায় বা থামতে বললে শান্তভাবে স্ট্যান্ডবাইয়ে যাবে
+            if is_goodbye_phrase(cleaned_text):
+                self._allow_followup = False
+                self.route_badge_changed.emit("STANDBY 💤")
+                self.tts_queue.put((sid, "ঠিক আছে, ডাকলেই চলে আসব।"))
+                self.tts_queue.put((sid, "__DONE__"))
+                return
+
+            handled, reply = local_router.route_local_command(
+                cleaned_text,
+                on_timer_done=self._speak_timer_alert,
+                ask_confirm=lambda lbl: self._ask_user_confirmation(lbl, sid),
+                take_screenshot_cb=self._take_screenshot_action,
+            )
+            if handled:
+                if not self._is_current(sid, abort_ev):
+                    return
+                self.route_badge_changed.emit("LOCAL ⚡")
+                if reply:
+                    self.tts_queue.put((sid, reply))
+                    self.tts_queue.put((sid, "__DONE__"))
+                else:
+                    self.state_changed.emit("idle")
+                return
+
+            self.route_badge_changed.emit("AI PLAN 🧠")
+            self.brain.run_plan(cleaned_text, sid, abort_ev)
+        finally:
+            self.is_processing = False
 
     async def _synthesize_bytes(self, text: str) -> bytes:
         communicate = edge_tts.Communicate(text, self.voice_name)
@@ -469,15 +615,23 @@ class JarvisEngine(QObject):
 
             if item == "__DONE__":
                 self.is_speaking = False
-                if self.tts_queue.empty() and not self.is_listening and self._is_current(sid):
+                if (
+                    self.tts_queue.empty()
+                    and not self.is_listening
+                    and not self.is_processing
+                    and self._is_current(sid)
+                ):
                     last_txt = self._last_spoken_text
                     self._last_spoken_text = ""
-                    # JARVIS নিজে প্রশ্ন করলে স্পিকার ইকো থামার পর (৩২০ms) অটো ফলো-আপ মাইক খুলবে
-                    if should_auto_followup(last_txt):
-                        time.sleep(0.32)
-                        if self._is_current(sid) and not self.is_listening:
+                    want_followup = self._allow_followup and (
+                        self.conversation_mode or should_auto_followup(last_txt)
+                    )
+                    if want_followup:
+                        time.sleep(0.36)
+                        if self._is_current(sid) and not self.is_listening and not self.is_processing:
                             self.start_listening(follow_up=True, from_wake=False)
                             continue
+                    self.route_badge_changed.emit("")
                     self.state_changed.emit("idle")
                 continue
 
@@ -525,20 +679,20 @@ HUD_HTML = (
   * { margin: 0; padding: 0; box-sizing: border-box; user-select: none; }
   html, body { width: 100%; height: 100%; background: transparent !important; overflow: hidden; font-family: 'Orbitron', sans-serif; color: #00f0ff; }
   .hud-wrapper { width: 410px; padding: 12px; display: flex; flex-direction: column; align-items: center; gap: 8px; }
-  .top-bar { width: 100%; display: flex; justify-content: space-between; align-items: center; padding: 6px 10px; background: rgba(4, 18, 30, 0.82); border: 1px solid rgba(0, 240, 255, 0.45); border-left: 3px solid #00f0ff; border-radius: 6px; backdrop-filter: blur(8px); box-shadow: 0 0 14px rgba(0, 240, 255, 0.18); cursor: grab; }
+  .top-bar { width: 100%; display: flex; justify-content: space-between; align-items: center; padding: 6px 8px; background: rgba(4, 18, 30, 0.82); border: 1px solid rgba(0, 240, 255, 0.45); border-left: 3px solid #00f0ff; border-radius: 6px; backdrop-filter: blur(8px); box-shadow: 0 0 14px rgba(0, 240, 255, 0.18); cursor: grab; }
   .top-bar:active { cursor: grabbing; }
-  .drag-left { display: flex; align-items: center; gap: 6px; }
-  .grip { color: rgba(0, 240, 255, 0.65); font-size: 12px; letter-spacing: -1px; }
-  .owner-tag { font-size: 10px; letter-spacing: 1.4px; font-weight: 700; color: #e6fcff; text-shadow: 0 0 8px #00f0ff; }
+  .drag-left { display: flex; align-items: center; gap: 5px; }
+  .grip { color: rgba(0, 240, 255, 0.65); font-size: 11px; letter-spacing: -1px; }
+  .owner-tag { font-size: 9.5px; letter-spacing: 1.2px; font-weight: 700; color: #e6fcff; text-shadow: 0 0 8px #00f0ff; }
   .owner-tag span { color: #00f0ff; }
-  .wake-pill { font-size: 7.5px; padding: 2px 6px; border-radius: 3px; border: 1px solid rgba(0, 240, 255, 0.35); color: rgba(0, 240, 255, 0.6); cursor: pointer; margin-right: 5px; background: transparent; font-family: 'Orbitron', sans-serif; transition: 0.2s; }
+  .wake-pill { font-size: 7px; padding: 2px 5px; border-radius: 3px; border: 1px solid rgba(0, 240, 255, 0.35); color: rgba(0, 240, 255, 0.6); cursor: pointer; margin-right: 4px; background: transparent; font-family: 'Orbitron', sans-serif; transition: 0.2s; }
   .wake-pill.on { border-color: #00ffaa; color: #00ffaa; box-shadow: 0 0 8px rgba(0, 255, 170, 0.35); }
   .wake-pill.loading { border-color: #ffb800; color: #ffb800; }
-  .route-badge { font-size: 7.5px; padding: 2px 5px; border-radius: 3px; border: 1px solid rgba(0, 240, 255, 0.4); color: #8cf6ff; margin-right: 5px; display: none; }
+  .route-badge { font-size: 7px; padding: 2px 4px; border-radius: 3px; border: 1px solid rgba(0, 240, 255, 0.4); color: #8cf6ff; margin-right: 4px; display: none; }
   .route-badge.show { display: inline-block; }
-  .status-pill { display: flex; align-items: center; gap: 5px; font-size: 8px; letter-spacing: 1px; }
+  .status-pill { display: flex; align-items: center; gap: 4px; font-size: 7.5px; letter-spacing: 0.8px; }
   .dot { width: 7px; height: 7px; border-radius: 50%; background: #00f0ff; box-shadow: 0 0 8px #00f0ff; animation: pulse 1.6s infinite; }
-  .icon-btn { background: transparent; border: 1px solid rgba(0, 240, 255, 0.4); color: #00f0ff; font-family: 'Orbitron', sans-serif; font-size: 10px; padding: 2px 6px; border-radius: 4px; cursor: pointer; margin-left: 4px; transition: 0.2s; }
+  .icon-btn { background: transparent; border: 1px solid rgba(0, 240, 255, 0.4); color: #00f0ff; font-family: 'Orbitron', sans-serif; font-size: 10px; padding: 2px 5px; border-radius: 4px; cursor: pointer; margin-left: 3px; transition: 0.2s; }
   .icon-btn:hover { background: rgba(0, 240, 255, 0.22); color: #fff; }
   .icon-btn.danger:hover { background: rgba(255, 70, 70, 0.35); border-color: #ff4d4d; }
   .core-box { position: relative; width: 214px; height: 214px; display: flex; align-items: center; justify-content: center; cursor: pointer; }
@@ -578,7 +732,8 @@ HUD_HTML = (
   <div class="top-bar" id="dragBar">
     <div class="drag-left"><span class="grip">⋮⋮</span><div class="owner-tag"><span>__OWNER__</span></div></div>
     <div style="display:flex; align-items:center;">
-      <button class="wake-pill" id="wakeBtn" onclick="sendCmd('TOGGLE_WAKE')" title="Hey Jarvis হ্যান্ডস-ফ্রি চালু/বন্ধ">WAKE</button>
+      <button class="wake-pill" id="wakeBtn" onclick="sendCmd('TOGGLE_WAKE')" title="'জার্ভিস' হ্যান্ডস-ফ্রি চালু/বন্ধ">WAKE</button>
+      <button class="wake-pill on" id="chatBtn" onclick="sendCmd('TOGGLE_CHAT')" title="কাজের পর অটো ফলো-আপ / গসিপ মোড">CHAT</button>
       <span class="route-badge" id="routeBadge"></span>
       <div class="status-pill"><div class="dot" id="statusDot"></div><span id="statusText">STANDBY</span></div>
       <button class="icon-btn" onclick="sendCmd('TOGGLE_MINI')">—</button>
@@ -589,7 +744,7 @@ HUD_HTML = (
     <canvas id="hudCanvas" width="214" height="214"></canvas>
     <div class="boot-overlay" id="bootOverlay">MARK XIII // LIVING OS<div class="welcome-name">WELCOME, __OWNER__</div></div>
   </div>
-  <div class="subtitle-card" id="subtitleBox">Mark XIII চালু হচ্ছে, অন্তরা...</div>
+  <div class="subtitle-card" id="subtitleBox">Mark XIII চালু হচ্ছে...</div>
   <div class="confirm-bar" id="confirmBar">
     <div class="confirm-text" id="confirmText">অনুমতি?</div>
     <div class="confirm-btns">
@@ -645,10 +800,15 @@ HUD_HTML = (
   function setWakeStatus(st) {
     const btn = document.getElementById('wakeBtn');
     btn.classList.remove('on', 'loading');
-    if (st === 'ON') { btn.textContent = 'WAKE ON'; btn.classList.add('on'); }
-    else if (st === 'LOADING') { btn.textContent = 'WAKE...'; btn.classList.add('loading'); }
+    if (st === 'ON') { btn.textContent = 'WAKE'; btn.classList.add('on'); }
+    else if (st === 'LOADING') { btn.textContent = 'WAKE..'; btn.classList.add('loading'); }
     else if (st === 'UNAVAILABLE') { btn.textContent = 'NO WAKE'; }
     else { btn.textContent = 'WAKE OFF'; }
+  }
+  function setChatMode(isOn) {
+    const btn = document.getElementById('chatBtn');
+    btn.classList.toggle('on', !!isOn);
+    btn.textContent = isOn ? 'CHAT' : 'CHAT OFF';
   }
   function showConfirm(msg) { const bar = document.getElementById('confirmBar'); if (msg) { document.getElementById('confirmText').textContent = msg; bar.classList.add('show'); } else bar.classList.remove('show'); }
   function setState(newState) {
@@ -764,6 +924,7 @@ class JarvisHUD(QMainWindow):
         self.engine.subtitle_changed.connect(lambda t: self._run_js(f"setSubtitle({json.dumps(t)});"))
         self.engine.route_badge_changed.connect(lambda b: self._run_js(f"setRouteBadge({json.dumps(b)});"))
         self.engine.wake_status_changed.connect(lambda w: self._run_js(f"setWakeStatus({json.dumps(w)});"))
+        self.engine.chat_mode_changed.connect(lambda c: self._run_js(f"setChatMode({json.dumps(bool(c))});"))
         self.engine.mic_level.connect(lambda l: self._run_js(f"setMicLevel({l:.3f});"))
         self.engine.confirm_requested.connect(lambda m: self._run_js(f"showConfirm({json.dumps(m)});"))
         self.engine.hide_hud_req.connect(lambda: self.setWindowOpacity(0.0))
@@ -783,7 +944,8 @@ class JarvisHUD(QMainWindow):
         menu = QMenu()
         menu.addAction("Show / Hide HUD", self.toggle_visibility)
         menu.addAction("Mini / Full Mode", self.toggle_mini)
-        menu.addAction("Toggle Hey Jarvis Wake", self.engine.toggle_wake_word)
+        menu.addAction("Toggle 'Jarvis' Wake Word", self.engine.toggle_wake_word)
+        menu.addAction("Toggle Continuous Chat Mode", self.engine.toggle_chat_mode)
         menu.addSeparator()
         menu.addAction("Quit JARVIS", self.quit_app)
         self.tray.setContextMenu(menu)
@@ -855,6 +1017,8 @@ class JarvisHUD(QMainWindow):
             self.toggle_mini()
         elif cmd == "TOGGLE_WAKE":
             self.engine.toggle_wake_word()
+        elif cmd == "TOGGLE_CHAT":
+            self.engine.toggle_chat_mode()
         elif cmd == "MOVE":
             try:
                 dx_s, dy_s = payload.split(",")
