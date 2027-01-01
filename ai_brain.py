@@ -24,6 +24,7 @@ from cdp_engine import cdp
 from memory_engine import ltm
 from session_memory import memory
 from vision_engine import OmniVisionEngine, ScreenVerifier
+from web_builder import WebBuilder
 
 BASE_DIR = Path(__file__).resolve().parent
 
@@ -38,7 +39,7 @@ PLANNER_SYSTEM_PROMPT = """তুমি JARVIS (Mark XIII-Universal)—অন্
 - সূক্ষ্ম ইশারা বোঝো: "আলো চোখে লাগছে" -> brightness ৩৫%; "খুব জোরে বাজছে" -> volume কমাও; স্থায়ী তথ্য পেলে "remember_fact" দিয়ে মনে রাখো।
 
 আউটপুট নিয়ম (সবচেয়ে জরুরি):
-- তোমাকে অবশ্যই এবং শুধুমাত্র একটি বৈধ JSON অবজেক্ট রিটার্ন করতে হবে—কোনো প্লেইন টেক্সট বা ``` ছাড়া:
+- তোমাকে অবশ্যই এবং শুধুমাত্র একটি বৈধ JSON অবজেক্ট রিটার্ন করতে হবে—কোনো প্লেইন টেক্সট বা কোড ব্লক চিহ্ন ছাড়া:
 {"reply": "কাজ শেষ হলে অন্তরাকে যা বলবে", "steps": [{"action": "...", ...}], "need_followup": false}
 - কখনো "steps": [] খালি রেখে কোনো কাজ করার কথা বলবে না! পিসিতে যেকোনো কাজ থাকলে "steps"-এ সঠিক অ্যাকশন থাকতেই হবে।
 
@@ -49,6 +50,13 @@ PLANNER_SYSTEM_PROMPT = """তুমি JARVIS (Mark XIII-Universal)—অন্
 4. যেকোনো লেখা বা নোট টেক্সট ফাইল হিসেবে Downloads/Desktop/Documents ফোল্ডারে সেভ করতে বললে কখনো Ctrl+S ডায়ালগ না খুলে সরাসরি "save_text_file" দাও। আর কোনো অ্যাপের ভেতর জটিল Save As বা ডায়ালগ কাজ হলে "gui_agent" দাও—কখনো অন্ধভাবে hotkey+wait+visual_type+enter চেইন দেবে না।
 5. "read_document"-এ ইউজার নির্দিষ্ট ফাইলের নাম বললে latest: false দাও ও query-তে ফাইলের নাম লেখো; শুধু "শেষ/সর্বশেষ ডাউনলোড করা ফাইল" বললে latest: true দাও।
 6. রিমাইন্ডার সেট/দেখা/বাতিল, স্মার্ট মুড (কোডিং/স্টাডি/গুড মর্নিং/রিল্যাক্স/মুভি/নাইট), বা ল্যাপটপের হেলথ (CPU/RAM/GPU/ব্যাটারি) জানতে চাইলে অবশ্যই Living OS অ্যাকশন (set_reminder, list_reminders, cancel_reminder, run_routine, system_health, watchdog_control) ব্যবহার করবে।
+7. ওয়েবসাইট বানানো, চালু করা, লাইভ এডিট ও আনডু নিয়ম:
+   - নতুন ওয়েবসাইট, মাল্টি-পেজ সাইট, ল্যান্ডিং পেজ, পোর্টফোলিও বা ওয়েব অ্যাপ বানাতে বললে:
+     * যদি ইউজার কোয়ালিটি (মিডিয়াম / হাই / বেস্ট / ভালো) না বলে, তাহলে তখনই build_website না চালিয়ে "steps": [] রেখে সংক্ষেপে প্রশ্ন করো: "কোন কোয়ালিটিতে বানাব—মিডিয়াম (দ্রুত ও কম খরচ) নাকি হাই/বেস্ট (সেরা ডিজাইন)?" (শেষে অবশ্যই ? দেবে)।
+     * ইউজার শুরুতেই কোয়ালিটি বলে দিলে, অথবা তোমার প্রশ্নের উত্তরে "মিডিয়াম" / "হাই" / "বেস্ট" / "ভালো" বললে, তখন আগের মেসেজের ওয়েবসাইট টপিকসহ "build_website" চালাও এবং "quality"-তে "medium" অথবা "high" বসাও।
+   - আগে JARVIS দিয়ে বানানো কোনো ওয়েবসাইট চালু করতে বা পোর্ট বদলাতে বললে -> "open_site_project" দাও। (YouTube বা Google-এর মতো সাধারণ সাইট খুলতে আগের মতোই "open_website" দেবে।)
+   - বানানো কোনো ওয়েবসাইটের নির্দিষ্ট লেখা, রঙ, বাটন, ছবি, লেআউট বদলাতে বা নতুন সেকশন/পেজ যোগ করতে বললে -> সরাসরি "edit_website" দাও (কোয়ালিটি আলাদা করে জিজ্ঞেস করার দরকার নেই)। অনলাইন থেকে নতুন ছবি আনতে হলে "image_query"-তে ইংরেজি কীওয়ার্ড দাও; আর ইউজার পিসির কোনো ছবির নাম বললে (যেমন shop.jpg) "local_image"-এ সেই ফাইলের নাম দাও।
+   - শেষ এডিট বাতিল করে ওয়েবসাইট আগের অবস্থায় ফিরিয়ে নিতে বললে -> "undo_website_edit" দাও।
 
 সঠিক JSON উদাহরণ:
 - ইউজার: "২ নম্বর ভিডিওটা / ৩ নম্বর প্রোডাক্টটা / প্রথম মেইলটা খোলো"
@@ -69,6 +77,20 @@ PLANNER_SYSTEM_PROMPT = """তুমি JARVIS (Mark XIII-Universal)—অন্
   উত্তর: {"reply": "মুড চালু করে দিচ্ছি।", "steps": [{"action": "run_routine", "mode": "coding"}], "need_followup": false}
 - ইউজার: "ল্যাপটপের অবস্থা কেমন?"
   উত্তর: {"reply": "ল্যাপটপের বর্তমান অবস্থা দেখে বলছি।", "steps": [{"action": "system_health"}], "need_followup": false}
+- ইউজার: "একটা কফি শপের জন্য সুন্দর মাল্টি-পেজ ওয়েবসাইট বানাও"
+  উত্তর: {"reply": "কফি শপের ওয়েবসাইটটা কোন কোয়ালিটিতে বানাব—মিডিয়াম (দ্রুত ও কম খরচ) নাকি হাই/বেস্ট (সেরা ডিজাইন)?", "steps": [], "need_followup": false}
+- ইউজার: "হাই কোয়ালিটিতে বানাও"
+  উত্তর: {"reply": "হাই কোয়ালিটিতে কফি শপের মাল্টি-পেজ ওয়েবসাইট বানাচ্ছি, একটু সময় দাও।", "steps": [{"action": "build_website", "prompt": "একটা কফি শপের জন্য সুন্দর মাল্টি-পেজ ওয়েবসাইট", "site_name": "", "style_hint": "", "language": "auto", "quality": "high", "auto_launch": true, "port": 0}], "need_followup": false}
+- ইউজার: "আমার বানানো কফি শপ ওয়েবসাইটটা ৩০১৫ পোর্টে চালু করো"
+  উত্তর: {"reply": "তোমার ওয়েবসাইটটা ৩০১৫ পোর্টে চালু করে দিচ্ছি।", "steps": [{"action": "open_site_project", "project": "coffee", "port": 3015}], "need_followup": false}
+- ইউজার: "হোম পেজের শিরোনাম বদলে 'সকালের সেরা কফি' করে দাও আর ব্যাকগ্রাউন্ডটা হালকা ক্রিম করো"
+  উত্তর: {"reply": "হোম পেজের শিরোনাম আর ব্যাকগ্রাউন্ড লাইভ বদলে দিচ্ছি।", "steps": [{"action": "edit_website", "instruction": "Change the home page main headline to 'সকালের সেরা কফি' and update the background color to soft warm cream", "project": "", "image_query": "", "local_image": "", "quality": "medium"}], "need_followup": false}
+- ইউজার: "হিরো ব্যানারের ছবিটা বদলে গরম ল্যাটে কফির ছবি বসাও"
+  উত্তর: {"reply": "ব্যানারের ছবিটা বদলে নতুন কফির ছবি বসিয়ে দিচ্ছি।", "steps": [{"action": "edit_website", "instruction": "Replace the hero banner image with a fresh hot latte coffee photo", "project": "", "image_query": "hot latte coffee cup artisan cafe", "local_image": "", "quality": "medium"}], "need_followup": false}
+- ইউজার: "ডেস্কটপের shop.jpg ছবিটা হোম পেজের ব্যানারে বসিয়ে দাও"
+  উত্তর: {"reply": "তোমার shop.jpg ছবিটা ব্যানারে বসিয়ে দিচ্ছি।", "steps": [{"action": "edit_website", "instruction": "Replace the home page hero banner image with the uploaded local image", "project": "", "image_query": "", "local_image": "shop.jpg", "quality": "medium"}], "need_followup": false}
+- ইউজার: "শেষ এডিটটা ভালো লাগেনি, আগের অবস্থায় ফিরিয়ে নাও"
+  উত্তর: {"reply": "আগের অবস্থায় ফিরিয়ে দিচ্ছি।", "steps": [{"action": "undo_website_edit", "project": ""}], "need_followup": false}
 
 অনুমোদিত ইউনিভার্সাল অ্যাকশনসমূহ:
 --- ১. ইউনিভার্সাল ভিশন ও অটোনোমাস এজেন্ট (যেকোনো অ্যাপ ও যেকোনো ওয়েবসাইট) ---
@@ -117,7 +139,13 @@ PLANNER_SYSTEM_PROMPT = """তুমি JARVIS (Mark XIII-Universal)—অন্
 35. {"action": "cancel_reminder", "query": "রিমাইন্ডারের বিষয়/নম্বর অথবা সব বাতিল করতে all"}
 36. {"action": "run_routine", "mode": "coding/study/good_morning/relax/movie/night"}
 37. {"action": "system_health"}
-38. {"action": "watchdog_control", "enabled": true, "quiet_minutes": 0}"""
+38. {"action": "watchdog_control", "enabled": true, "quiet_minutes": 0}
+
+--- ৬. মাল্টি-পেজ ওয়েবসাইট বিল্ডার ও লাইভ এডিটর (Next.js + Express + SQLite) ---
+39. {"action": "build_website", "prompt": "ইউজার যেমন ওয়েবসাইট চেয়েছে তার সম্পূর্ণ বিবরণ (আগের মেসেজের টপিকসহ)", "site_name": "নির্দিষ্ট ব্র্যান্ড নাম বললে, নাহলে খালি", "style_hint": "কোনো রঙ বা ডিজাইন স্টাইল বললে, নাহলে খালি", "language": "auto/bn/en", "quality": "medium অথবা high", "auto_launch": true, "port": 0}
+40. {"action": "open_site_project", "project": "আগে বানানো সাইটের নাম (খালি রাখলে সর্বশেষ বানানো সাইট চালু করবে)", "port": 0, "backend_port": 0}
+41. {"action": "edit_website", "instruction": "ঠিক কোন লেখা, ছবি, রঙ, বাটন বা পেজ বদলাতে হবে তার স্পষ্ট বিবরণ", "project": "কোন সাইট এডিট করবে (খালি রাখলে এখন চালু বা সর্বশেষ সাইট)", "image_query": "অনলাইন থেকে নতুন ছবি আনতে হলে ইংরেজি সার্চ শব্দ, নাহলে খালি", "local_image": "ইউজারের পিসির ছবির নাম যেমন shop.jpg বললে, নাহলে খালি", "quality": "medium অথবা high"}
+42. {"action": "undo_website_edit", "project": "কোন সাইটের শেষ এডিট বাতিল করবে (খালি রাখলে সর্বশেষ সাইট)"}"""
 
 UI_SCAN_HINTS = (
     "ক্লিক", "চাপো", "বাটন", "মেনু", "ট্যাব", "বক্সে", "লিখে দাও", "পাঠাও", "সেন্ড",
@@ -138,8 +166,11 @@ ACTION_PROMISE_CUES = (
     "লিখে দিচ্ছি", "টাইপ করে", "টাইপ করছি", "সামনে আনছি", "নিয়ে যাচ্ছি", "নিয়ে গেছি",
     "পাঠিয়ে দিচ্ছি", "কমিয়ে দিচ্ছি", "বাড়িয়ে দিচ্ছি", "সার্চ করে", "বন্ধ করে দিচ্ছি",
     "সেভ করে দিচ্ছি", "সেট করে দিচ্ছি", "মনে করিয়ে দেব", "করে দিচ্ছি", "দিচ্ছি।",
+    "বানিয়ে দিচ্ছি", "বানাচ্ছি", "তৈরি করছি", "তৈরি করে দিচ্ছি",
+    "বদলে দিচ্ছি", "এডিট করে দিচ্ছি", "আপডেট করে দিচ্ছি", "ফিরিয়ে দিচ্ছি", "ফিরিয়ে দিচ্ছি",
     "clicking", "opening", "playing", "starting", "typing", "switching", "searching",
-    "seeking", "skipping", "saving", "reminding", "setting",
+    "seeking", "skipping", "saving", "reminding", "setting", "building", "creating",
+    "editing", "updating", "replacing", "reverting", "undoing",
 )
 
 USER_ACTION_INTENT_CUES = (
@@ -149,9 +180,12 @@ USER_ACTION_INTENT_CUES = (
     "সেকেন্ড", "মিনিট", "সামনে যাও", "পেছনে যাও", "ফুলস্ক্রিন", "সাবটাইটেল", "স্পিড",
     "মনে করিয়ে", "রিমাইন্ডার", "মুড", "রুটিন", "গুড মর্নিং", "শুভ সকাল", "নাইট মুড",
     "কোডিং মুড", "স্টাডি মুড", "মুভি মুড", "রিল্যাক্স মুড", "গার্ডিয়ান", "অবস্থা কেমন",
+    "ওয়েবসাইট", "ওয়েবসাইট", "ওয়েব অ্যাপ", "ওয়েব অ্যাপ", "বানাও", "বানিয়ে দাও",
+    "বদলাও", "বদলে দাও", "চেঞ্জ কর", "এডিট কর", "আপডেট কর", "আগের অবস্থায়", "আগের অবস্থায়", "আনডু",
     "click", "open", "play", "start", "type", "search", "switch", "close", "scroll", "save",
     "forward", "backward", "rewind", "skip", "seek", "fullscreen", "captions", "speed",
     "remind", "reminder", "routine", "mode", "health", "watchdog",
+    "website", "landing page", "portfolio", "edit", "change", "update", "replace", "undo", "revert",
 )
 
 INFO_GATHER_ACTIONS = {"web_search", "get_weather", "read_document"}
@@ -216,11 +250,39 @@ ACTION_ALIASES = {
     "pc_status": "system_health",
     "system_status": "system_health",
     "watchdog": "watchdog_control",
+    "create_website": "build_website",
+    "make_website": "build_website",
+    "generate_website": "build_website",
+    "web_builder": "build_website",
+    "build_site": "build_website",
+    "run_website": "open_site_project",
+    "launch_website": "open_site_project",
+    "start_website": "open_site_project",
+    "change_port": "open_site_project",
+    "restart_website": "open_site_project",
+    "change_site_port": "open_site_project",
+    "open_project": "open_site_project",
+    "edit_site": "edit_website",
+    "update_website": "edit_website",
+    "modify_website": "edit_website",
+    "change_website": "edit_website",
+    "live_edit": "edit_website",
+    "change_image": "edit_website",
+    "change_text": "edit_website",
+    "undo_edit": "undo_website_edit",
+    "revert_website": "undo_website_edit",
+    "undo_site": "undo_website_edit",
+    "revert_edit": "undo_website_edit",
+}
+
+QUALITY_ONLY_WORDS = {
+    "medium", "high", "best", "good", "pro", "normal", "standard",
+    "মিডিয়াম", "মিডিয়াম", "হাই", "বেস্ট", "ভালো", "ভাল", "সেরা", "নরমাল",
 }
 
 
 def clean_for_tts(s: str) -> str:
-    s = re.sub(r"[*_`#~>|]", "", s or "")
+    s = re.sub(r"[*_\x60#~>|]", "", s or "")
     return re.sub(r"\s+", " ", s).strip()
 
 
@@ -325,8 +387,8 @@ def extract_json_plan(raw_text: str) -> tuple[dict, bool]:
     if not txt:
         return {"reply": "", "steps": [], "need_followup": False}, False
 
-    txt_clean = re.sub(r"^```(?:json)?\s*", "", txt, flags=re.IGNORECASE)
-    txt_clean = re.sub(r"\s*```$", "", txt_clean).strip()
+    txt_clean = re.sub(r"^\x60{3}(?:json)?\s*", "", txt, flags=re.IGNORECASE)
+    txt_clean = re.sub(r"\s*\x60{3}$", "", txt_clean).strip()
 
     def _pack(obj: dict) -> dict:
         steps = obj.get("steps", [])
@@ -405,6 +467,38 @@ def normalize_step(step: dict) -> dict:
         s["mode"] = s.get("routine") or s.get("name") or ""
     if act == "cancel_reminder" and not s.get("query"):
         s["query"] = s.get("target") or s.get("id") or s.get("name") or ""
+    if act == "build_website":
+        if not s.get("prompt"):
+            s["prompt"] = s.get("description") or s.get("idea") or s.get("topic") or s.get("request") or ""
+        if not s.get("site_name"):
+            s["site_name"] = s.get("name") or s.get("brand") or s.get("title") or ""
+        if not s.get("style_hint"):
+            s["style_hint"] = s.get("style") or s.get("theme") or ""
+        if not s.get("language"):
+            s["language"] = "auto"
+        s["quality"] = str(s.get("quality") or s.get("tier") or s.get("mode") or "medium").strip() or "medium"
+        if "auto_launch" not in s:
+            s["auto_launch"] = True
+        s["port"] = _safe_int(s.get("port", 0), 0)
+        s["backend_port"] = _safe_int(s.get("backend_port", 0), 0)
+    if act == "open_site_project":
+        if not s.get("project"):
+            s["project"] = s.get("name") or s.get("slug") or s.get("site") or s.get("query") or ""
+        s["port"] = _safe_int(s.get("port", 0), 0)
+        s["backend_port"] = _safe_int(s.get("backend_port", 0), 0)
+    if act == "edit_website":
+        if not s.get("instruction"):
+            s["instruction"] = s.get("prompt") or s.get("change") or s.get("description") or s.get("request") or ""
+        if not s.get("project"):
+            s["project"] = s.get("name") or s.get("slug") or s.get("site") or ""
+        if not s.get("image_query"):
+            s["image_query"] = s.get("image_search") or s.get("photo_query") or ""
+        if not s.get("local_image"):
+            s["local_image"] = s.get("image_file") or s.get("file_path") or ""
+        s["quality"] = str(s.get("quality") or s.get("tier") or "medium").strip() or "medium"
+    if act == "undo_website_edit":
+        if not s.get("project"):
+            s["project"] = s.get("name") or s.get("slug") or s.get("site") or ""
     return s
 
 
@@ -453,6 +547,8 @@ class AIBrain:
             callbacks=self.cb,
         )
 
+        self.web_builder = WebBuilder(callbacks=self.cb)
+
         browser_engine.register_visual_click_callback(self._visual_click_from_hook)
 
         self.past_session_summary = self._load_past_chat_summary()
@@ -480,6 +576,18 @@ class AIBrain:
             ensure_ascii=False,
         )
         self.history.append({"role": "assistant", "content": payload})
+
+    def _recover_website_prompt(self, raw_prompt: str, user_text: str) -> str:
+        """ইউজার শুধু 'হাই' বা 'মিডিয়াম' বললে আগের মেসেজ থেকে আসল ওয়েবসাইটের টপিক খুঁজে নেয়।"""
+        cand = (raw_prompt or "").strip()
+        if cand and cand.lower() not in QUALITY_ONLY_WORDS and len(cand.split()) > 1:
+            return cand
+        for msg in reversed(self.history[:-1]):
+            if msg.get("role") == "user":
+                prev = str(msg.get("content", "")).strip()
+                if prev and prev.lower() not in QUALITY_ONLY_WORDS:
+                    return prev
+        return cand or user_text
 
     def _discover_live_vision_models(self):
         try:
@@ -548,6 +656,12 @@ class AIBrain:
             pc_agent.get_live_context_summary(),
             f"- বর্তমান তারিখ ও সময়: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M (%A)')}",
         ]
+
+        if self.web_builder.active_project_dir:
+            parts.append(
+                f"- বর্তমানে চালু ওয়েবসাইট প্রজেক্ট: {self.web_builder.active_project_dir.name} "
+                f"(Port :{self.web_builder.active_front_port or 3000})"
+            )
 
         cdp_line = cdp.get_page_context()
         if cdp_line:
@@ -1115,6 +1229,68 @@ class AIBrain:
             )
             return ok, msg, None
 
+        # ---- Phase 5: মাল্টি-পেজ ওয়েবসাইট বিল্ডার, লাইভ এডিটর ও আনডু (V4) ----
+        if act == "build_website":
+            prompt_txt = self._recover_website_prompt(str(step.get("prompt", "")), user_text)
+            quality_txt = str(step.get("quality", "medium")).strip() or "medium"
+            self.cb["badge"]("WEB BUILD 🛠️")
+            self.cb["subtitle"]("মাল্টি-পেজ ফুল-স্ট্যাক ওয়েবসাইট বানানো শুরু করছি...")
+
+            # JARVIS-এর মেমোরি থেকে ইউজারের আসল নাম ও পরিচয় সংগ্রহ করা
+            default_owner = os.environ.get("JARVIS_OWNER_NAME", "").strip() or "অন্তরা (Auntora)"
+            ltm_facts = ""
+            try:
+                ltm_facts = ltm.build_long_term_context() or ""
+            except Exception:
+                ltm_facts = ""
+            owner_ctx = f"Default User Name: {default_owner}"
+            if ltm_facts:
+                owner_ctx += f"\n{ltm_facts[:850]}"
+
+            ok, msg = self.web_builder.build_website(
+                prompt=prompt_txt,
+                site_name=str(step.get("site_name", "")).strip(),
+                style_hint=str(step.get("style_hint", "")).strip(),
+                language=str(step.get("language", "auto")).strip() or "auto",
+                quality=quality_txt,
+                auto_launch=bool(step.get("auto_launch", True)),
+                port=_safe_int(step.get("port", 0), 0),
+                backend_port=_safe_int(step.get("backend_port", 0), 0),
+                owner_context=owner_ctx,
+                sid=sid,
+                abort_ev=abort_ev,
+            )
+            return ok, msg, None
+
+        if act == "open_site_project":
+            proj_q = str(step.get("project", "")).strip()
+            ok, msg = self.web_builder.launch_project(
+                project_query=proj_q,
+                port=_safe_int(step.get("port", 0), 0),
+                backend_port=_safe_int(step.get("backend_port", 0), 0),
+                sid=sid,
+                abort_ev=abort_ev,
+            )
+            return ok, msg, None
+
+        if act == "edit_website":
+            inst = str(step.get("instruction", "")).strip() or user_text
+            ok, msg = self.web_builder.edit_website(
+                instruction=inst,
+                project_query=str(step.get("project", "")).strip(),
+                image_query=str(step.get("image_query", "")).strip(),
+                local_image=str(step.get("local_image", "")).strip(),
+                quality=str(step.get("quality", "medium")).strip() or "medium",
+                sid=sid,
+                abort_ev=abort_ev,
+            )
+            return ok, msg, None
+
+        if act == "undo_website_edit":
+            proj_q = str(step.get("project", "")).strip()
+            ok, msg = self.web_builder.undo_last_edit(project_query=proj_q)
+            return ok, msg, None
+
         if act == "analyze_screen":
             q = str(step.get("question", "স্ক্রিনে কী আছে সংক্ষেপে বলো।"))
             ok, ans = self._analyze_screen(q)
@@ -1156,6 +1332,7 @@ class AIBrain:
                 "analyze_screen", "gui_agent", "open_cdp_chrome", "save_text_file",
                 "set_reminder", "list_reminders", "cancel_reminder",
                 "run_routine", "system_health", "watchdog_control",
+                "build_website", "open_site_project", "edit_website", "undo_website_edit",
             ) and msg:
                 direct_speech = msg
 
@@ -1165,14 +1342,13 @@ class AIBrain:
         return observations, failures, direct_speech
 
     def _looks_like_unfulfilled_promise(self, user_text: str, reply: str, valid_json: bool) -> bool:
-        low_r = (reply or "").lower()
-        low_u = (user_text or "").lower()
+        low_r = (reply or "").lower().strip()
+        low_u = (user_text or "").lower().strip()
+        if valid_json and low_r.endswith("?"):
+            return False
         if any(cue in low_r for cue in ACTION_PROMISE_CUES):
             return True
         if any(h in low_u for h in USER_ACTION_INTENT_CUES):
-            if not low_r.endswith("?"):
-                return True
-        if not valid_json and any(h in low_u for h in USER_ACTION_INTENT_CUES):
             return True
         return False
 
@@ -1247,7 +1423,8 @@ class AIBrain:
                                 "তুমি কাজের কথা বলেছ কিন্তু \"steps\" খালি রেখেছ! "
                                 "কোনো প্লেইন টেক্সট ছাড়াই বৈধ JSON দাও যেখানে \"steps\"-এ আসল অ্যাকশন থাকবে "
                                 '(যেমন gui_agent, visual_click, visual_type, video_control, seek_timestamp, '
-                                'save_text_file, set_reminder, run_routine, system_health, open_url)।'
+                                'save_text_file, set_reminder, run_routine, system_health, build_website, '
+                                'open_site_project, edit_website, undo_website_edit, open_url)।'
                             ),
                         },
                     ]
