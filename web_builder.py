@@ -14,6 +14,7 @@ import requests
 from openai import OpenAI
 
 import web_architect as wa
+import web_modules as wm
 
 WIN_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -400,6 +401,36 @@ class WebBuilder:
         if not isinstance(bp.get("image_slots"), list):
             bp["image_slots"] = []
 
+        # ম্যাপ ও ফোল্ডার গ্যালারি অটো-ডিটেকশন (যাতে AI ভুলে না যায়)
+        raw_feats = bp.get("features") if isinstance(bp.get("features"), list) else []
+        feats = [str(f).strip().lower() for f in raw_feats if f]
+        low_p = (prompt or "").lower()
+        if any(w in low_p for w in ("map", "ম্যাপ", "মানচিত্র", "সিরাজগঞ্জ", "sirajganj", "location map", "district")):
+            if "map" not in feats:
+                feats.append("map")
+        if any(w in low_p for w in ("folder", "ফোল্ডার", "ফাইল এর মত", "ফাইলের মত", "album", "অ্যালবাম", "my photos", "আমার ছবি")):
+            if "folder_gallery" not in feats:
+                feats.append("folder_gallery")
+        bp["features"] = list(dict.fromkeys(feats))
+
+        map_cfg = bp.get("map_config") if isinstance(bp.get("map_config"), dict) else {}
+        if "map" in bp["features"]:
+            map_cfg["enabled"] = True
+            if not map_cfg.get("center_lat"):
+                map_cfg["center_lat"] = 23.8103
+                map_cfg["center_lng"] = 90.4125
+                map_cfg["zoom"] = 7
+            if not map_cfg.get("pins") and ("সিরাজগঞ্জ" in low_p or "sirajganj" in low_p):
+                map_cfg["pins"] = [{
+                    "name": "সিরাজগঞ্জ" if bp["language"] == "bn" else "Sirajganj",
+                    "note": "বাংলাদেশের প্রাণকেন্দ্র — যমুনা নদীর তীরে" if bp["language"] == "bn" else "Highlighted district on the Jamuna river",
+                    "lat": 24.4534,
+                    "lng": 89.7007,
+                    "radius_km": 24,
+                    "is_primary": 1,
+                }]
+        bp["map_config"] = map_cfg
+
         print(
             f"[WEB_BUILDER PLAN] Brand='{brand}' | Kind={bp.get('project_kind')} "
             f"| Pages={[p['route'] for p in bp['pages']]} | Photos={bp['needs_photos']}"
@@ -409,6 +440,22 @@ class WebBuilder:
         return bp
 
     # ---- ধাপ ২: নিজস্ব ব্যাকএন্ড তৈরি + SQLite থেকে আসল Seed Data ডাম্প ----
+    def _wire_admin_routes_into_server(self, server_code: str) -> str:
+        code = (server_code or "").strip()
+        code = re.sub(r"express\.json\(\s*\)", 'express.json({ limit: "15mb" })', code)
+        if "registerAdminRoutes" not in code:
+            inject_line = '\nrequire("./admin_routes").registerAdminRoutes(app, require("./db").db);\n'
+            m = re.search(r"app\.use\(express\.json\([^)]*\)\);?", code)
+            if m:
+                code = code[: m.end()] + inject_line + code[m.end() :]
+            else:
+                m2 = re.search(r"app\.use\(cors\([^)]*\)\);?", code)
+                if m2:
+                    code = code[: m2.end()] + inject_line + code[m2.end() :]
+                else:
+                    code = code + inject_line
+        return code + "\n"
+
     def _dump_sqlite_seed_data(self, backend_dir: Path) -> tuple[bool, dict, str]:
         dump_script = (
             "const { db } = require('./db.js');"
@@ -518,6 +565,13 @@ class WebBuilder:
         if not db_code.strip() or not server_code.strip():
             return False, "ব্যাকএন্ডের db.js বা server.js তৈরি করা যায়নি।", "", {}
 
+        admin_routes_path = backend_dir / "admin_routes.js"
+        admin_routes_path.write_text(
+            wm.get_admin_routes_js(blueprint, images, blueprint.get("map_config")),
+            encoding="utf-8",
+        )
+        server_code = self._wire_admin_routes_into_server(server_code)
+
         db_path = backend_dir / "db.js"
         server_path = backend_dir / "server.js"
         db_path.write_text(db_code, encoding="utf-8")
@@ -585,7 +639,7 @@ class WebBuilder:
                 if rel.endswith("db.js"):
                     db_path.write_text(content, encoding="utf-8")
                 elif rel.endswith("server.js"):
-                    server_path.write_text(content, encoding="utf-8")
+                    server_path.write_text(self._wire_admin_routes_into_server(content), encoding="utf-8")
 
         return False, "ব্যাকএন্ড যাচাই করা যায়নি।", "", {}
 
@@ -966,9 +1020,12 @@ export default function RootLayout({{ children }}) {{
         if not self._is_alive(sid, abort_ev):
             return False, "কাজটি বাতিল করা হয়েছে।", False
 
-        self._subtitle("অ্যানিমেশন (motion) ও আইকন (lucide-react) ইনস্টল করছি...")
+        features = blueprint.get("features") or []
+        has_map = ("map" in features) or bool((blueprint.get("map_config") or {}).get("enabled"))
+        npm_pkgs = ["motion", "lucide-react"] + (["leaflet"] if has_map else [])
+        self._subtitle(f"প্যাকেজ ইনস্টল করছি ({', '.join(npm_pkgs)})...")
         ok_deps, deps_out = self._run_cmd_non_interactive(
-            ["npm", "install", "motion", "lucide-react", "--no-audit", "--no-fund"],
+            ["npm", "install", *npm_pkgs, "--no-audit", "--no-fund"],
             cwd=frontend_dir,
             timeout=180,
         )
@@ -999,6 +1056,19 @@ export default function RootLayout({{ children }}) {{
             encoding="utf-8",
         )
 
+        # V5 প্রি-টেস্টেড মডিউল বসানো (0 AI ক্রেডিট, 0 এরর): Admin Panel + SiteImage + FolderGallery + Map
+        is_bn_site = blueprint.get("language") == "bn"
+        comp_dir = root_dir / "components"
+        (comp_dir / "SiteImage.jsx").write_text(wm.get_site_image_jsx(), encoding="utf-8")
+        (comp_dir / "FolderGallery.jsx").write_text(wm.get_folder_gallery_jsx(is_bn=is_bn_site), encoding="utf-8")
+        admin_dir = app_dir / "admin"
+        admin_dir.mkdir(parents=True, exist_ok=True)
+        (admin_dir / "page.js").write_text(wm.get_admin_page_jsx(is_bn=is_bn_site), encoding="utf-8")
+        if has_map:
+            (comp_dir / "InteractiveMap.jsx").write_text(wm.get_interactive_map_jsx(), encoding="utf-8")
+            (comp_dir / "InteractiveMapClient.jsx").write_text(wm.get_interactive_map_client_jsx(), encoding="utf-8")
+        print(f"[WEB_BUILDER V5 MODULES] Admin=/admin | SiteImage=ON | FolderGallery=ON | Map={has_map}")
+
         # সংক্ষিপ্ত API Contract (পুরো server.js না পাঠিয়ে ৭০% ক্রেডিট বাঁচানো)
         api_contract = wa.extract_api_contract(server_code)
         seed_schema = wa.build_seed_schema_preview(seed_snapshot)
@@ -1012,6 +1082,8 @@ export default function RootLayout({{ children }}) {{
             "layout_direction": blueprint.get("layout_direction"),
             "pages": blueprint.get("pages"),
             "owner_context": blueprint.get("owner_context", ""),
+            "features": features,
+            "map_config": blueprint.get("map_config") or {},
         }
 
         tier = normalize_quality(quality)
@@ -1064,6 +1136,12 @@ export default function RootLayout({{ children }}) {{
             route = pg["route"]
             self._subtitle(f"প্রিমিয়াম পেজ তৈরি করছি ({idx}/{total_pages}): {route} ...")
 
+            widget_hints = ""
+            if has_map and route == "/":
+                widget_hints += "- MAP ENABLED: Import `InteractiveMap from '@/components/InteractiveMap'` and render `<InteractiveMap title=\"...\" subtitle=\"...\" />` on this page!\n"
+            if "folder_gallery" in features and idx == 1:
+                widget_hints += "- FOLDER ALBUM ENABLED: Import `FolderGallery from '@/components/FolderGallery'` and render `<FolderGallery title=\"...\" subtitle=\"...\" />` on this page!\n"
+
             page_user_prompt = (
                 f"Generate `{target_file}` for route `{route}`.\n"
                 f"Page purpose: {pg['purpose']}\n\n"
@@ -1073,7 +1151,8 @@ export default function RootLayout({{ children }}) {{
                 f"{api_contract}\n\n"
                 "REMINDERS:\n"
                 "- Import `{ SEED_DATA } from '@/lib/seedData'` for instant initial state (NEVER render empty 'will appear here' boxes!).\n"
-                "- If needs_photos is true, import `{ SITE_IMAGES } from '@/lib/siteImages'` and render real `<img>` frames (NO blank monogram boxes!).\n"
+                "- If needs_photos is true, import `SiteImage from '@/components/SiteImage'` and use `<SiteImage slot=\"...\" alt=\"...\" className=\"...\" />` so /admin uploads update live!\n"
+                f"{widget_hints}"
                 "- Do NOT render Navbar or Footer (RootLayout already renders them).\n"
                 f"Output using ===FILE: {target_file}=== ... ===END_FILE=== markers."
             )
@@ -1257,6 +1336,7 @@ export default function RootLayout({{ children }}) {{
 
     def _write_launcher_and_readme(self, project_dir: Path, blueprint: dict, frontend_port: int = 3000, backend_port: int = 5000):
         slug = blueprint.get("slug") or project_dir.name
+        admin_pin = os.environ.get("JARVIS_ADMIN_PIN", "1234").strip() or "1234"
         brand = blueprint.get("brand_name") or slug
         pages_list = "\n".join(f"- {p['route']} ({p['nav_label']})" for p in blueprint.get("pages", []))
 
@@ -1272,7 +1352,7 @@ echo   Starting {slug} (Backend :%BACK_PORT% + Frontend :%FRONT_PORT%)
 echo ======================================================
 
 > "%~dp0frontend\\.env.local" echo NEXT_PUBLIC_API_URL=http://localhost:%BACK_PORT%
-start "Backend - {slug}" cmd /k "cd /d %~dp0backend && set PORT=%BACK_PORT% && node server.js"
+start "Backend - {slug}" cmd /k "cd /d %~dp0backend && set PORT=%BACK_PORT% && set JARVIS_ADMIN_PIN={admin_pin} && node server.js"
 timeout /t 2 /nobreak >nul
 start "Frontend - {slug}" cmd /k "cd /d %~dp0frontend && set NEXT_PUBLIC_API_URL=http://localhost:%BACK_PORT% && npm run dev -- -p %FRONT_PORT%"
 timeout /t 4 /nobreak >nul
@@ -1429,6 +1509,7 @@ Custom ports: start_site.bat 3015 5015
 
         back_env = dict(os.environ)
         back_env["PORT"] = str(chosen_back)
+        back_env["JARVIS_ADMIN_PIN"] = os.environ.get("JARVIS_ADMIN_PIN", "1234").strip() or "1234"
 
         front_env = dict(os.environ)
         front_env["PORT"] = str(chosen_front)

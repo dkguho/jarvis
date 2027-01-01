@@ -45,4 +45,5 @@ routines.json
 .vscode/
 .idea/
 Thumbs.db
-.DS_Store
+.DS_Store*.pyc
+_patch_*.py
