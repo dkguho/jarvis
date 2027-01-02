@@ -1,3 +1,4 @@
+import os
 import base64
 import ctypes
 import ctypes.wintypes as wintypes
@@ -209,7 +210,10 @@ class OmniVisionEngine:
         self._load_attempted = False
 
     def start_prewarm(self):
-        threading.Thread(target=self._ensure_loaded, daemon=True).start()
+        if os.environ.get("JARVIS_PRELOAD_VISION", "0").strip() == "1":
+            threading.Thread(target=self._ensure_loaded, daemon=True).start()
+        else:
+            print("[JARVIS VISION] OmniParser v2 Lazy-Load READY (RAM/VRAM saved until screen vision is needed).")
 
     def _ensure_loaded(self) -> bool:
         if self.ready:

@@ -1,3 +1,25 @@
+try:
+    import jarvis_cache_manager
+except Exception:
+    jarvis_cache_manager = None
+
+import concurrent.futures
+import atexit
+try:
+    import runtime_verifier
+except Exception:
+    runtime_verifier = None
+
+try:
+    import credit_tracker
+except Exception:
+    credit_tracker = None
+
+try:
+    import jarvis_fx
+except Exception:
+    jarvis_fx = None
+
 import json
 import os
 import re
@@ -73,6 +95,7 @@ class WebBuilder:
                     "X-Title": "JARVIS WebBuilder V4.5",
                 },
             )
+        atexit.register(self._stop_previous_servers)
 
     def get_models_for_quality(self, quality: str = "medium", role: str = "ui") -> tuple[str, list[str]]:
         tier = normalize_quality(quality)
@@ -100,6 +123,11 @@ class WebBuilder:
                 pass
 
     def _subtitle(self, text: str):
+        if jarvis_fx is not None:
+            try:
+                jarvis_fx.code_step(text)
+            except Exception:
+                pass
         fn = self.cb.get("subtitle")
         if callable(fn):
             try:
@@ -237,7 +265,15 @@ class WebBuilder:
         temperature: float = 0.3,
     ) -> str:
         if self.client is None:
-            raise RuntimeError(".env ফাইলে সঠিক OPENROUTER_API_KEY পাওয়া যায়নি।")
+            raise RuntimeError(".env ফাইলে সঠিক OPENROUTER_API_KEY পাওয়া যায়নি।")
+
+        if credit_tracker is not None:
+            over, spent, limit = credit_tracker.is_over_budget()
+            if over:
+                raise RuntimeError(
+                    f"দৈনিক ক্রেডিট লিমিট (${limit:.2f}) শেষ হয়ে গেছে (আজ খরচ: ${spent:.2f})। "
+                    ".env-এ JARVIS_DAILY_BUDGET বাড়ালে আবার চলবে।"
+                )
 
         tier, models = self.get_models_for_quality(quality, role=role)
         messages = [
@@ -269,19 +305,36 @@ class WebBuilder:
                         resp = self.client.chat.completions.create(**kwargs)
                     else:
                         raise
+                if credit_tracker is not None:
+                    try:
+                        credit_tracker.record_usage(m, getattr(resp, "usage", None), tag=f"web_{role}")
+                    except Exception:
+                        pass
                 choice = resp.choices[0]
                 self._last_finish_reason = str(getattr(choice, "finish_reason", "") or "")
                 content = (choice.message.content or "").strip()
                 if self._last_finish_reason == "length":
                     print(f"[WEB_BUILDER WARN] Output hit max_tokens ({max_tokens}) on {m}!")
                 if content:
+                    if jarvis_fx is not None:
+                        try:
+                            jarvis_fx.stream_code(f"{role.upper()} // {m}", content)
+                        except Exception:
+                            pass
                     return content
             except Exception as e:
                 last_err = e
                 print(f"[WEB_BUILDER LLM ERR] {m}: {e}")
+                if credit_tracker is not None:
+                    ek, ebn = credit_tracker.classify_api_error(e)
+                    if ek in ("no_credit", "auth", "offline", "budget") and ebn:
+                        raise RuntimeError(ebn) from e
+                    if ek == "rate_limit":
+                        time.sleep(2.5)
                 continue
 
-        raise RuntimeError(f"AI কোডিং মডেল উত্তর দেয়নি: {last_err}")
+        raise RuntimeError(f"AI কোডিং মডেল উত্তর দেয়নি: {last_err}")
+
 
     # ---- ধাপ ১: মাল্টি-পেজ ব্লুপ্রিন্ট প্ল্যানিং (সস্তা Logic মডেলে) ----
     def generate_plan(
@@ -580,10 +633,33 @@ class WebBuilder:
         if not self._is_alive(sid, abort_ev):
             return False, "কাজটি বাতিল করা হয়েছে।", "", {}
 
-        self._subtitle("ব্যাকএন্ডের Express ও CORS প্যাকেজ ইনস্টল করছি...")
-        ok_npm, npm_out = self._run_cmd(["npm", "install", "--no-audit", "--no-fund"], cwd=backend_dir, timeout=180)
-        if not ok_npm:
-            return False, f"ব্যাকএন্ড npm install ব্যর্থ হয়েছে: {npm_out[-180:]}", "", {}
+        be_needed = ["express", "cors"]
+        try:
+            _be_pkg = json.loads((backend_dir / "package.json").read_text(encoding="utf-8"))
+            be_needed = list((_be_pkg.get("dependencies") or {}).keys()) or be_needed
+        except Exception:
+            pass
+
+        be_cached = False
+        if jarvis_cache_manager is not None and jarvis_cache_manager.seed_backend_from_cache(backend_dir):
+            be_missing = jarvis_cache_manager.get_missing_packages(backend_dir, be_needed)
+            if not be_missing:
+                be_cached = True
+                self._subtitle("লোকাল ক্যাশ থেকে ১ সেকেন্ডে ব্যাকএন্ড প্যাকেজ রেডি করেছি ⚡")
+            else:
+                self._subtitle(f"ব্যাকএন্ডের বাড়তি প্যাকেজ ইনস্টল করছি ({', '.join(be_missing)})...")
+                ok_npm, npm_out = self._run_cmd(["npm", "install", "--no-audit", "--no-fund"], cwd=backend_dir, timeout=180)
+                if not ok_npm:
+                    return False, f"ব্যাকএন্ড npm install ব্যর্থ হয়েছে: {npm_out[-180:]}", "", {}
+                be_cached = True
+
+        if not be_cached:
+            self._subtitle("ব্যাকএন্ডের Express ও CORS প্যাকেজ ইনস্টল করছি...")
+            ok_npm, npm_out = self._run_cmd(["npm", "install", "--no-audit", "--no-fund"], cwd=backend_dir, timeout=180)
+            if not ok_npm:
+                return False, f"ব্যাকএন্ড npm install ব্যর্থ হয়েছে: {npm_out[-180:]}", "", {}
+            if jarvis_cache_manager is not None:
+                jarvis_cache_manager.save_backend_cache(backend_dir)
 
         for attempt in range(3):
             if not self._is_alive(sid, abort_ev):
@@ -594,6 +670,12 @@ class WebBuilder:
                 ok_chk, chk_out = self._run_cmd(["node", "--check", str(fpath)], cwd=backend_dir, timeout=20)
                 if not ok_chk:
                     errors.append(f"[Syntax Error in {fname}]\n{chk_out}")
+                else:
+                    code_txt = fpath.read_text(encoding="utf-8")
+                    if "db.pragma(" in code_txt:
+                        errors.append(f"[Invalid Node 22 SQLite API in {fname}] `db.pragma(...)` does not exist in node:sqlite! Use `db.exec('PRAGMA ...')` instead.")
+                    if "db.transaction(" in code_txt:
+                        errors.append(f"[Invalid Node 22 SQLite API in {fname}] `db.transaction(...)` does not exist in node:sqlite! Run statements directly with `stmt.run(...)`.")
 
             seed_snapshot = {}
             if not errors:
@@ -607,9 +689,15 @@ class WebBuilder:
                 print(f"[WEB_BUILDER V4] Backend verified! Seeded tables: {table_counts}")
                 return True, "ব্যাকএন্ড তৈরি ও যাচাই সম্পন্ন।", final_server, seed_snapshot
 
-            if attempt == 2:
-                return False, f"ব্যাকএন্ড ঠিক করা যায়নি: {errors[0][:180]}", "", {}
+            err_joined = "\n\n".join(errors)
+            print(f"[WEB_BUILDER BACKEND ERR #{attempt + 1}]\n{err_joined[-1200:]}")
 
+            if attempt == 2:
+                return False, f"ব্যাকএন্ড ঠিক করা যায়নি: {err_joined[-280:]}", "", {}
+
+            # ২য় চেষ্টায় অটো বড়/স্মার্ট মডেল দিয়ে ঠিক করা যাতে একই ভুল বারবার না হয়
+            fix_role = "logic" if attempt == 0 else "ui"
+            fix_tier = quality if attempt == 0 else "high"
             self._subtitle(f"ব্যাকএন্ডে ছোট এরর ধরা পড়েছে, ঠিক করছি ({attempt + 1}/2)...")
             sqlite_file = backend_dir / "database.sqlite"
             if sqlite_file.exists():
@@ -619,18 +707,22 @@ class WebBuilder:
                     pass
 
             fix_prompt = (
-                "Fix the following Node.js 22 / Express 5 / node:sqlite backend error(s):\n\n"
-                + "\n\n".join(errors)
-                + f"\n\nCurrent backend/db.js:\n{db_path.read_text(encoding='utf-8')}\n\n"
-                + f"Current backend/server.js:\n{server_path.read_text(encoding='utf-8')}\n\n"
-                + "Return ONLY fixed file(s) using ===FILE: backend/...=== markers."
+                "Fix the following Node.js 22 / Express 5 / `node:sqlite` backend error(s):\n\n"
+                + err_joined[-2000:]
+                + "\n\nCRITICAL Node 22 `node:sqlite` REMINDERS:\n"
+                "- NEVER use `db.pragma(...)` -> use `db.exec('PRAGMA foreign_keys = ON;')`\n"
+                "- NEVER use `db.transaction(...)` -> run `stmt.run(a, b, c)` directly in a normal for-loop\n"
+                "- NEVER pass an array to `stmt.run([a, b])` -> pass separate args `stmt.run(a, b)`\n"
+                f"\nCurrent backend/db.js:\n{db_path.read_text(encoding='utf-8')}\n\n"
+                f"Current backend/server.js:\n{server_path.read_text(encoding='utf-8')}\n\n"
+                "Return ONLY fixed file(s) using ===FILE: backend/...=== markers."
             )
             raw_fix = self._call_coding_llm(
                 system_prompt=wa.DEBUG_FIX_PROMPT,
                 user_prompt=fix_prompt,
-                quality=quality,
-                role="logic",
-                max_tokens=8000,
+                quality=fix_tier,
+                role=fix_role,
+                max_tokens=10000,
                 expect_json=False,
                 temperature=0.1,
             )
@@ -643,7 +735,6 @@ class WebBuilder:
 
         return False, "ব্যাকএন্ড যাচাই করা যায়নি।", "", {}
 
-    # ---- ফ্রন্টএন্ড কনফিগারেশন হেল্পার ----
     def _ensure_tailwind_v4(self, frontend_dir: Path):
         pkg_path = frontend_dir / "package.json"
         need_tw = True
@@ -744,21 +835,74 @@ body {{
   color: var(--color-ink);
   font-family: var(--font-copy), system-ui, sans-serif;
   -webkit-font-smoothing: antialiased;
+  overflow-x: hidden;
 }}
 
 .font-display {{
   font-family: var(--font-heading), Georgia, serif;
 }}
 
+/* প্রাণবন্ত স্টুডিও হোভার ও মাইক্রো-ইন্টারঅ্যাকশন */
+.studio-card {{
+  transition: transform 0.32s cubic-bezier(0.22, 1, 0.36, 1),
+              box-shadow 0.32s cubic-bezier(0.22, 1, 0.36, 1),
+              border-color 0.28s ease;
+}}
+.studio-card:hover {{
+  transform: translateY(-5px);
+  box-shadow: 0 18px 38px -20px rgba(15, 23, 42, 0.18);
+  border-color: color-mix(in srgb, var(--color-accent) 42%, var(--color-border));
+}}
+
+.studio-btn {{
+  transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1),
+              box-shadow 0.25s ease,
+              background-color 0.22s ease,
+              opacity 0.22s ease;
+}}
+.studio-btn:hover {{
+  transform: translateY(-2px);
+  box-shadow: 0 10px 24px -12px color-mix(in srgb, var(--color-accent) 55%, transparent);
+}}
+.studio-btn:active {{
+  transform: translateY(0) scale(0.97);
+}}
+
+.studio-link {{
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}}
+.studio-link::after {{
+  content: "";
+  position: absolute;
+  left: 0;
+  bottom: -2px;
+  width: 100%;
+  height: 1.5px;
+  background-color: var(--color-accent);
+  transform: scaleX(0);
+  transform-origin: right center;
+  transition: transform 0.3s cubic-bezier(0.22, 1, 0.36, 1);
+}}
+.studio-link:hover::after {{
+  transform: scaleX(1);
+  transform-origin: left center;
+}}
+
+/* বাংলা অক্ষর যেন কোনো অবস্থাতেই ভেঙে না যায় */
 html[lang="bn"],
-html[lang="bn"] * {{
+html[lang="bn"] *,
+html[lang="bn"] *::before,
+html[lang="bn"] *::after {{
   letter-spacing: 0 !important;
+  font-variant-ligatures: normal !important;
 }}
 
 html[lang="bn"] h1,
 html[lang="bn"] h2,
 html[lang="bn"] h3 {{
-  line-height: 1.35;
+  line-height: 1.36;
 }}
 """
         (app_dir / "globals.css").write_text(css, encoding="utf-8")
@@ -772,7 +916,8 @@ html[lang="bn"] h3 {{
                 except Exception:
                     pass
 
-        is_bn = blueprint.get("language") == "bn"
+        bn_sample = f"{blueprint.get('brand_name', '')} {blueprint.get('tagline', '')}"
+        is_bn = (blueprint.get("language") == "bn") or bool(re.search(r"[\u0980-\u09FF]", bn_sample))
         fonts = blueprint.get("fonts") or {}
         disp_name, disp_cfg = wa.resolve_font_config(fonts.get("display", ""), is_bn=is_bn, is_display=True)
         body_name, body_cfg = wa.resolve_font_config(fonts.get("body", ""), is_bn=is_bn, is_display=False)
@@ -784,10 +929,18 @@ html[lang="bn"] h3 {{
         desc_json = json.dumps(blueprint.get("tagline", "Built with JARVIS Mark XIII"), ensure_ascii=False)
         lang_attr = "bn" if is_bn else "en"
 
+        is_game_layout = (
+            bool(blueprint.get("is_game", False))
+            or ("game" in str(blueprint.get("project_kind", "")).lower())
+            or str(blueprint.get("game_mode", "none")).lower() not in ("", "none")
+        )
+        nav_import = "" if is_game_layout else 'import Navbar from "@/components/Navbar";\nimport Footer from "@/components/Footer";\n'
+        nav_el = "" if is_game_layout else "        <Navbar />\n"
+        foot_el = "" if is_game_layout else "        <Footer />\n"
+
         layout_code = f"""{import_line}
 import "./globals.css";
-import Navbar from "@/components/Navbar";
-import Footer from "@/components/Footer";
+{nav_import}import MotionStudio from "@/components/MotionStudio";
 
 const headingFont = {disp_name}({{
   subsets: {json.dumps(disp_cfg['subsets'])},
@@ -812,10 +965,8 @@ export default function RootLayout({{ children }}) {{
   return (
     <html lang="{lang_attr}" suppressHydrationWarning className={{`${{headingFont.variable}} ${{copyFont.variable}}`}}>
       <body suppressHydrationWarning className="min-h-screen flex flex-col bg-[var(--color-bg)] text-[var(--color-ink)] antialiased selection:bg-[var(--color-accent)] selection:text-[var(--color-accent-ink)]">
-        <Navbar />
-        <div className="flex-1">{{children}}</div>
-        <Footer />
-      </body>
+{nav_el}        <MotionStudio>{{children}}</MotionStudio>
+{foot_el}      </body>
     </html>
   );
 }}
@@ -863,9 +1014,191 @@ export default function RootLayout({{ children }}) {{
         joined = "\n".join(clean_lines).strip()
         return joined[-max_chars:] if len(joined) > max_chars else joined
 
-    def _extract_error_files(self, build_out: str, frontend_dir: Path, has_src: bool) -> list[Path]:
-        clean_err = self._clean_build_error(build_out, max_chars=4500)
+    def _get_installed_lucide_icons(self, frontend_dir: Path) -> set[str]:
+        """ইনস্টল থাকা lucide-react থেকে সব আসল আইকনের নাম পড়ে নেয় ($0 খরচ)।"""
+        import subprocess
+        if not (frontend_dir / "node_modules" / "lucide-react").exists():
+            return set()
+        try:
+            res = subprocess.run(
+                [
+                    self._resolve_tool("node"),
+                    "-e",
+                    "import('lucide-react').then(m=>console.log(JSON.stringify(Object.keys(m)))).catch(()=>console.log('[]'))",
+                ],
+                cwd=str(frontend_dir),
+                capture_output=True,
+                text=True,
+                timeout=12,
+                creationflags=0x08000000,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                arr = json.loads(res.stdout.strip().splitlines()[-1])
+                return set(arr) if isinstance(arr, list) else set()
+        except Exception:
+            pass
+        return set()
+
+    def _local_zero_credit_autofix(
+        self,
+        frontend_dir: Path,
+        has_src: bool,
+        blueprint: dict,
+        build_err: str = "",
+    ) -> int:
+        """পেইড AI ডাকার আগেই পিসিতে $0 খরচে কমন ভুলগুলো (AbortError, আইকন, ইমপোর্ট, গেম layout) ঠিক করে।"""
         root = (frontend_dir / "src") if has_src else frontend_dir
+        fixed_count = 0
+        valid_icons = self._get_installed_lucide_icons(frontend_dir)
+
+        # যদি build_err থেকে সরাসরি কোনো অচেনা lucide আইকনের নাম পাওয়া যায়
+        bad_icons_from_err = set()
+        if build_err and "lucide-react" in build_err:
+            for m in re.finditer(r"Export\s+([A-Z][A-Za-z0-9_]*)\s+doesn't exist", build_err):
+                bad_icons_from_err.add(m.group(1))
+
+        is_game = (
+            bool(blueprint.get("is_game", False))
+            or ("game" in str(blueprint.get("project_kind", "")).lower())
+            or str(blueprint.get("game_mode", "none")).lower() not in ("", "none")
+        )
+
+        # ১. গেম মোডে layout.js-এ যদি Navbar/Footer থেকে যায় এবং ফাইল না থাকে, সরিয়ে দেওয়া
+        layout_p = root / "app" / "layout.js"
+        if layout_p.exists():
+            ltxt = layout_p.read_text(encoding="utf-8")
+            orig_l = ltxt
+            if is_game or not (root / "components" / "Navbar.jsx").exists():
+                ltxt = re.sub(r"^\s*import\s+Navbar\s+from\s+['\"][^'\"]+['\"];?\s*\r?\n", "", ltxt, flags=re.M)
+                ltxt = re.sub(r"\s*<Navbar\s*/?>\s*\r?\n?", "\n", ltxt)
+            if is_game or not (root / "components" / "Footer.jsx").exists():
+                ltxt = re.sub(r"^\s*import\s+Footer\s+from\s+['\"][^'\"]+['\"];?\s*\r?\n", "", ltxt, flags=re.M)
+                ltxt = re.sub(r"\s*<Footer\s*/?>\s*\r?\n?", "\n", ltxt)
+            if ltxt != orig_l:
+                layout_p.write_text(ltxt, encoding="utf-8")
+                fixed_count += 1
+
+        # ২. সব পেজ ও কম্পোনেন্টে কমন বাগ অটো-ফিক্স
+        for folder in ("app", "components", "lib"):
+            base = root / folder
+            if not base.exists():
+                continue
+            for fp in base.rglob("*"):
+                if not fp.is_file() or fp.suffix.lower() not in (".js", ".jsx"):
+                    continue
+                if "node_modules" in fp.parts or ".next" in fp.parts:
+                    continue
+                try:
+                    txt = fp.read_text(encoding="utf-8")
+                except Exception:
+                    continue
+                orig = txt
+
+                # 2a. ভাঙা রিলেটিভ পাথ (./components/ -> @/components/)
+                txt = re.sub(r"""from\s+(['"])\./(components|lib)/""", r"from \1@/\2/", txt)
+
+                # 2b. seedData বনাম SEED_DATA ইমপোর্ট অমিল ফিক্স
+                txt = re.sub(
+                    r"""import\s*\{\s*seedData\s*\}\s*from\s*(['"])@/lib/seedData\1""",
+                    r"import { SEED_DATA as seedData } from \1@/lib/seedData\1",
+                    txt,
+                )
+
+                # 2c. AbortError ক্র্যাশ ফিক্স (try/catch এবং .catch() দুটোতেই, যাতে /admin ক্লিক করলে লাল এরর না আসে)
+                if ("AbortController" in txt or ".abort()" in txt) and "AbortError" not in txt:
+                    def _guard_try_catch(m):
+                        v = m.group(1)
+                        return f"catch ({v}) {{\n      if ({v}?.name === 'AbortError') return;"
+
+                    def _guard_dot_catch_arrow(m):
+                        v = m.group(1) or m.group(2)
+                        return f".catch(({v}) => {{\n      if ({v}?.name === 'AbortError') return;"
+
+                    def _guard_dot_catch_fn(m):
+                        v = m.group(1)
+                        return f".catch(function ({v}) {{\n      if ({v}?.name === 'AbortError') return;"
+
+                    def _guard_dot_catch_expr(m):
+                        v = m.group(1) or m.group(2)
+                        expr = m.group(3)
+                        return f".catch(({v}) => {{ if ({v}?.name === 'AbortError') return; {expr}; }})"
+
+                    txt = re.sub(r"(?<!\.)\bcatch\s*\(\s*([A-Za-z_$][\w$]*)\s*\)\s*\{", _guard_try_catch, txt)
+                    txt = re.sub(r"\.catch\s*\(\s*(?:\(\s*([A-Za-z_$][\w$]*)\s*\)|([A-Za-z_$][\w$]*))\s*=>\s*\{", _guard_dot_catch_arrow, txt)
+                    txt = re.sub(r"\.catch\s*\(\s*function\s*\(\s*([A-Za-z_$][\w$]*)\s*\)\s*\{", _guard_dot_catch_fn, txt)
+                    txt = re.sub(r"\.catch\s*\(\s*(?:\(\s*([A-Za-z_$][\w$]*)\s*\)|([A-Za-z_$][\w$]*))\s*=>\s*(console\.(?:error|warn)\([^)]*\))\s*\)", _guard_dot_catch_expr, txt)
+
+                # 2d. অচেনা lucide-react আইকন $0 খরচে নিরাপদ Sparkles আইকনে অ্যালিয়াস করা
+                if "lucide-react" in txt and (valid_icons or bad_icons_from_err):
+                    def _fix_lucide_block(m):
+                        inner = m.group(1)
+                        quote = m.group(2)
+                        parts = [p.strip() for p in inner.split(",") if p.strip()]
+                        new_parts = []
+                        changed_here = False
+                        for p in parts:
+                            if " as " in p:
+                                src_n, alias_n = [x.strip() for x in p.split(" as ", 1)]
+                            else:
+                                src_n, alias_n = p, p
+                            is_bad = (src_n in bad_icons_from_err) or (bool(valid_icons) and src_n not in valid_icons)
+                            if is_bad:
+                                new_parts.append(f"Sparkles as {alias_n}")
+                                changed_here = True
+                            else:
+                                new_parts.append(p)
+                        if not changed_here:
+                            return m.group(0)
+                        return f'import {{ {", ".join(new_parts)} }} from {quote}lucide-react{quote}'
+
+                    txt = re.sub(
+                        r"""import\s*\{([^}]+)\}\s*from\s*(['"])lucide-react\2""",
+                        _fix_lucide_block,
+                        txt,
+                    )
+
+                # 2e. ফোনে Wi-Fi দিয়ে সাইট খুললেও যেন localhost:5000-এর বদলে ল্যাপটপের IP পায়
+                if "NEXT_PUBLIC_API_URL" in txt and "window.location.hostname" not in txt:
+                    def _make_lan_api(m):
+                        q = m.group(1)
+                        fb = m.group(2)
+                        return (
+                            f'const API_BASE = (typeof window !== "undefined" && window.location.hostname '
+                            f'&& window.location.hostname !== "localhost" && window.location.hostname !== "127.0.0.1") '
+                            f'? (process.env.NEXT_PUBLIC_API_URL || {q}{fb}{q}).replace("localhost", window.location.hostname).replace("127.0.0.1", window.location.hostname) '
+                            f': (process.env.NEXT_PUBLIC_API_URL || {q}{fb}{q});'
+                        )
+                    txt = re.sub(
+                        r"""const\s+API_BASE\s*=\s*process\.env\.NEXT_PUBLIC_API_URL\s*\|\|\s*(['"])(http://localhost:\d+)\1\s*;""",
+                        _make_lan_api,
+                        txt,
+                    )
+
+                if txt != orig:
+                    fp.write_text(txt, encoding="utf-8")
+                    fixed_count += 1
+
+        if fixed_count > 0:
+            print(f"[WEB_BUILDER $0 AUTOFIX] Fixed {fixed_count} file(s) locally with $0 credits!")
+        return fixed_count
+
+    def _extract_error_files(self, build_out: str, frontend_dir: Path, has_src: bool) -> list[Path]:
+        clean_err = self._clean_build_error(build_out, max_chars=4200)
+        # Import traces বাদ দিয়ে আসল এররের অংশটুকু আলাদা করা যাতে ভালো ফাইল অযথা টার্গেট না হয়
+        primary_err = re.sub(r"Import traces:[\s\S]*?(?=\n\./|\nError:|\Z)", "\n", clean_err)
+        root = (frontend_dir / "src") if has_src else frontend_dir
+
+        protected_core = {
+            "components/SiteImage.jsx",
+            "components/InteractiveMap.jsx",
+            "components/InteractiveMapClient.jsx",
+            "components/FolderGallery.jsx",
+            "components/MotionStudio.jsx",
+            "components/ThreeStage.jsx",
+            "components/ThreeStageClient.jsx",
+            "components/GameLobby.jsx",
+            "app/admin/page.js",
+        }
 
         all_files: list[tuple[str, Path]] = []
         for folder in ("app", "components", "lib"):
@@ -881,38 +1214,47 @@ export default function RootLayout({{ children }}) {{
 
         scored: list[tuple[int, Path]] = []
         for rel, fpath in all_files:
+            # প্রি-বিল্ট নিরাপদ মডিউলগুলোকে কেবল তখনই ধরবে যখন সরাসরি সেটির লাইনে এরর দেখায়
+            if rel in protected_core:
+                if f"./{rel}:" not in primary_err and f"{rel}:" not in primary_err:
+                    continue
+
             score = 0
-            if rel in clean_err or f"./{rel}" in clean_err:
-                score += 120
+            if f"./{rel}:" in primary_err or f"{rel}:" in primary_err:
+                score += 200
+            elif rel in primary_err or f"./{rel}" in primary_err:
+                score += 130
+            elif rel in clean_err:
+                score += 40
+
             bname = fpath.name
-            if bname not in ("page.js", "layout.js") and re.search(rf"(?<![A-Za-z0-9_]){re.escape(bname)}(?![A-Za-z0-9_])", clean_err):
-                score += 90
-            elif bname == "page.js":
+            if bname == "page.js":
                 parent = fpath.parent.name
-                if parent != "app" and f"{parent}/page.js" in clean_err:
-                    score += 110
-                elif "./app/page.js" in clean_err or "app/page.js" in clean_err:
-                    score += 95
-            elif bname == "layout.js" and "layout.js" in clean_err:
-                score += 25
+                if parent != "app" and (f"/{parent}" in primary_err or f"{parent}/page.js" in primary_err):
+                    score += 140
+                elif "./app/page.js" in primary_err or 'prerendering page "/"' in primary_err:
+                    score += 120
+            elif bname == "layout.js" and ("./app/layout.js" in primary_err or "app/layout.js" in primary_err):
+                score += 120
 
             if score > 0:
                 scored.append((score, fpath))
 
         scored.sort(key=lambda x: -x[0])
         picked: list[Path] = []
-        for _, p in scored:
+        for sc, p in scored:
             if p not in picked:
                 picked.append(p)
-            if len(picked) >= 4:
+            # ক্রেডিট বাঁচাতে: যদি ১টা স্পষ্ট ফাইল ধরা পড়ে (>=200), সর্বোচ্চ ২টা ফাইলই নেবে
+            if len(picked) >= 2:
                 break
 
         if not picked:
-            for fb in ("components/Footer.jsx", "components/Navbar.jsx", "app/page.js", "app/layout.js"):
+            for fb in ("app/page.js", "app/layout.js"):
                 c = root / fb
                 if c.exists():
                     picked.append(c)
-        return picked[:4]
+        return picked[:2]
 
     def _check_lucide_imports(self, frontend_dir: Path, has_src: bool) -> tuple[str, list[Path]]:
         root = (frontend_dir / "src") if has_src else frontend_dir
@@ -993,45 +1335,68 @@ export default function RootLayout({{ children }}) {{
         sid: int | None = None,
         abort_ev: threading.Event | None = None,
     ) -> tuple[bool, str, bool]:
+        # [V7.2 SAFE GAME INIT]
+        is_game = bool(blueprint.get('is_game', False)) or ('game' in str(blueprint.get('project_kind', '')).lower())
+        game_mode = str(blueprint.get('game_mode') or ('single_2d' if is_game else 'none')).lower()
+        is_3d_game = game_mode.endswith('_3d')
+        is_multi_game = game_mode.startswith('multi_')
+        is_bn_site = (blueprint.get('language') == 'bn')
         if not self._is_alive(sid, abort_ev):
             return False, "কাজটি বাতিল করা হয়েছে।", False
 
         self._badge("NEXT.JS ⚡")
-        self._subtitle("Next.js 16 (JavaScript) মাল্টি-পেজ প্রজেক্ট তৈরি করছি...")
-
-        ok_cna, cna_out = self._run_cmd_non_interactive(
-            [
-                "npx", "--yes", "create-next-app@latest", "frontend",
-                "--js", "--tailwind", "--no-eslint", "--app", "--yes",
-            ],
-            cwd=project_dir,
-            timeout=240,
-        )
         frontend_dir = project_dir / "frontend"
-        if not ok_cna or not frontend_dir.exists():
-            ok_cna2, cna_out2 = self._run_cmd_non_interactive(
-                ["npx", "--yes", "create-next-app@latest", "frontend", "--js", "--yes"],
+        seeded_from_cache = False
+
+        if jarvis_cache_manager is not None and jarvis_cache_manager.has_frontend_cache():
+            self._subtitle("লোকাল ক্যাশ থেকে ৫ সেকেন্ডে Next.js 16 প্রজেক্ট রেডি করছি ⚡")
+            seeded_from_cache = jarvis_cache_manager.seed_frontend_from_cache(frontend_dir)
+
+        if not seeded_from_cache:
+            self._subtitle("Next.js 16 (JavaScript) মাল্টি-পেজ প্রজেক্ট তৈরি করছি...")
+            ok_cna, cna_out = self._run_cmd_non_interactive(
+                [
+                    "npx", "--yes", "create-next-app@latest", "frontend",
+                    "--js", "--tailwind", "--no-eslint", "--app", "--yes",
+                ],
                 cwd=project_dir,
                 timeout=240,
             )
-            if not ok_cna2 or not frontend_dir.exists():
-                return False, f"Next.js প্রজেক্ট তৈরি করা যায়নি: {(cna_out2 or cna_out)[-200:]}", False
+            if not ok_cna or not frontend_dir.exists():
+                ok_cna2, cna_out2 = self._run_cmd_non_interactive(
+                    ["npx", "--yes", "create-next-app@latest", "frontend", "--js", "--yes"],
+                    cwd=project_dir,
+                    timeout=240,
+                )
+                if not ok_cna2 or not frontend_dir.exists():
+                    return False, f"Next.js প্রজেক্ট তৈরি করা যায়নি: {(cna_out2 or cna_out)[-200:]}", False
 
         if not self._is_alive(sid, abort_ev):
             return False, "কাজটি বাতিল করা হয়েছে।", False
 
         features = blueprint.get("features") or []
         has_map = ("map" in features) or bool((blueprint.get("map_config") or {}).get("enabled"))
-        npm_pkgs = ["motion", "lucide-react"] + (["leaflet"] if has_map else [])
-        self._subtitle(f"প্যাকেজ ইনস্টল করছি ({', '.join(npm_pkgs)})...")
-        ok_deps, deps_out = self._run_cmd_non_interactive(
-            ["npm", "install", *npm_pkgs, "--no-audit", "--no-fund"],
-            cwd=frontend_dir,
-            timeout=180,
-        )
-        if not ok_deps:
-            return False, f"motion/lucide-react ইনস্টল হয়নি: {deps_out[-180:]}", False
+        npm_pkgs = ["gsap", "motion", "lucide-react"] + (["leaflet"] if has_map else [])
 
+        if jarvis_cache_manager is not None:
+            missing_pkgs = jarvis_cache_manager.get_missing_packages(frontend_dir, npm_pkgs)
+        else:
+            missing_pkgs = list(npm_pkgs)
+
+        if missing_pkgs:
+            self._subtitle(f"প্যাকেজ ইনস্টল করছি ({', '.join(missing_pkgs)})...")
+            ok_deps, deps_out = self._run_cmd_non_interactive(
+                ["npm", "install", *missing_pkgs, "--no-audit", "--no-fund"],
+                cwd=frontend_dir,
+                timeout=180,
+            )
+            if not ok_deps:
+                return False, f"motion/lucide-react ইনস্টল হয়নি: {deps_out[-180:]}", False
+        else:
+            print("[JARVIS CACHE] All required frontend packages already present (0s npm install)!")
+
+        if not seeded_from_cache and jarvis_cache_manager is not None:
+            jarvis_cache_manager.save_frontend_cache(frontend_dir)
         self._ensure_tailwind_v4(frontend_dir)
 
         has_src = (frontend_dir / "src" / "app").exists()
@@ -1060,6 +1425,7 @@ export default function RootLayout({{ children }}) {{
         is_bn_site = blueprint.get("language") == "bn"
         comp_dir = root_dir / "components"
         (comp_dir / "SiteImage.jsx").write_text(wm.get_site_image_jsx(), encoding="utf-8")
+        (comp_dir / "MotionStudio.jsx").write_text(wm.get_motion_studio_jsx(), encoding="utf-8")
         (comp_dir / "FolderGallery.jsx").write_text(wm.get_folder_gallery_jsx(is_bn=is_bn_site), encoding="utf-8")
         admin_dir = app_dir / "admin"
         admin_dir.mkdir(parents=True, exist_ok=True)
@@ -1090,52 +1456,52 @@ export default function RootLayout({{ children }}) {{
         self._badge(f"UI ({tier.upper()}) 🎨")
 
         # ৩ক. শেয়ার করা Navbar ও Footer
-        self._subtitle("নেভিগেশন বার ও ফুটার ডিজাইন করছি...")
-        shared_raw = self._call_coding_llm(
-            system_prompt=wa.get_shared_ui_prompt(),
-            user_prompt=(
-                f"Brand & Pages:\n{json.dumps(compact_bp, ensure_ascii=False, indent=2)}\n\n"
-                "Build `components/Navbar.jsx` and `components/Footer.jsx` (neither takes required props)."
-            ),
-            quality=tier,
-            role="ui",
-            max_tokens=10000,
-            expect_json=False,
-            temperature=0.35,
-        )
-        shared_files = wa.parse_file_blocks(shared_raw)
-        print(f"[WEB_BUILDER SHARED UI] Written: {self._write_parsed_frontend_files(shared_files, frontend_dir, has_src)}")
+        if not is_game:
+            self._subtitle("নেভিগেশন বার ও ফুটার ডিজাইন করছি...")
+            shared_raw = self._call_coding_llm(
+                system_prompt=wa.get_shared_ui_prompt(),
+                user_prompt=(
+                    f"Brand & Pages:\n{json.dumps(compact_bp, ensure_ascii=False, indent=2)}\n\n"
+                    "Build `components/Navbar.jsx` and `components/Footer.jsx` (neither takes required props)."
+                ),
+                quality=tier,
+                role="ui",
+                max_tokens=10000,
+                expect_json=False,
+                temperature=0.35,
+            )
+            shared_files = wa.parse_file_blocks(shared_raw)
+            print(f"[WEB_BUILDER SHARED UI] Written: {self._write_parsed_frontend_files(shared_files, frontend_dir, has_src)}")
 
-        for req_comp in ("components/Navbar.jsx", "components/Footer.jsx"):
-            comp_path = self._map_frontend_path(req_comp, frontend_dir, has_src)
-            if not comp_path.exists():
-                retry_raw = self._call_coding_llm(
-                    system_prompt=wa.get_shared_ui_prompt(),
-                    user_prompt=f"Write ONLY `{req_comp}` for:\n{json.dumps(compact_bp, ensure_ascii=False, indent=2)}",
-                    quality=tier,
-                    role="ui",
-                    max_tokens=6000,
-                    expect_json=False,
-                    temperature=0.2,
-                )
-                rp = wa.parse_file_blocks(retry_raw)
-                if not rp and retry_raw.strip():
-                    rp = {req_comp: wa.sanitize_code_for_path(req_comp, retry_raw)}
-                self._write_parsed_frontend_files(rp, frontend_dir, has_src)
+            for req_comp in ("components/Navbar.jsx", "components/Footer.jsx"):
+                comp_path = self._map_frontend_path(req_comp, frontend_dir, has_src)
+                if not comp_path.exists():
+                    retry_raw = self._call_coding_llm(
+                        system_prompt=wa.get_shared_ui_prompt(),
+                        user_prompt=f"Write ONLY `{req_comp}` for:\n{json.dumps(compact_bp, ensure_ascii=False, indent=2)}",
+                        quality=tier,
+                        role="ui",
+                        max_tokens=6000,
+                        expect_json=False,
+                        temperature=0.2,
+                    )
+                    rp = wa.parse_file_blocks(retry_raw)
+                    if not rp and retry_raw.strip():
+                        rp = {req_comp: wa.sanitize_code_for_path(req_comp, retry_raw)}
+                    self._write_parsed_frontend_files(rp, frontend_dir, has_src)
 
         # ৩খ. প্রতিটি পেজ আলাদা করে তৈরি (কম্প্যাক্ট কনটেক্সট + Instant Seed Data + Real Images)
         pages = blueprint.get("pages", [])
         total_pages = len(pages)
         img_keys = list((images or {}).keys())
 
-        for idx, pg in enumerate(pages, start=1):
-            if not self._is_alive(sid, abort_ev):
-                return False, "কাজটি বাতিল করা হয়েছে।", has_src
 
+        # [V7.4 PARALLEL MULTI-PAGE BUILD — একই কোয়ালিটি, ৩ গুণ দ্রুত]
+        def _build_single_page_task(idx: int, pg: dict):
+            if not self._is_alive(sid, abort_ev):
+                return None
             target_file = pg["file"]
             route = pg["route"]
-            self._subtitle(f"প্রিমিয়াম পেজ তৈরি করছি ({idx}/{total_pages}): {route} ...")
-
             widget_hints = ""
             if has_map and route == "/":
                 widget_hints += "- MAP ENABLED: Import `InteractiveMap from '@/components/InteractiveMap'` and render `<InteractiveMap title=\"...\" subtitle=\"...\" />` on this page!\n"
@@ -1169,9 +1535,35 @@ export default function RootLayout({{ children }}) {{
             page_files = wa.parse_file_blocks(page_raw)
             if not page_files and page_raw.strip():
                 page_files = {target_file: wa.sanitize_code_for_path(target_file, page_raw)}
+            return idx, route, page_files
 
-            written_pg = self._write_parsed_frontend_files(page_files, frontend_dir, has_src)
-            print(f"[WEB_BUILDER PAGE {idx}/{total_pages}] {route} -> {written_pg}")
+        if total_pages <= 1:
+            for idx, pg in enumerate(pages, start=1):
+                if not self._is_alive(sid, abort_ev):
+                    return False, "কাজটি বাতিল করা হয়েছে।", has_src
+                self._subtitle(f"প্রিমিয়াম পেজ তৈরি করছি ({idx}/{total_pages}): {pg['route']} ...")
+                res_p = _build_single_page_task(idx, pg)
+                if res_p is None:
+                    return False, "কাজটি বাতিল করা হয়েছে।", has_src
+                p_idx, p_route, p_files = res_p
+                written_pg = self._write_parsed_frontend_files(p_files, frontend_dir, has_src)
+                print(f"[WEB_BUILDER PAGE {p_idx}/{total_pages}] {p_route} -> {written_pg}")
+        else:
+            self._subtitle(f"একসাথে {total_pages}টি প্রিমিয়াম পেজ তৈরি করছি (প্যারালাল টার্বো)...")
+            done_cnt = 0
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, total_pages)) as pg_pool:
+                futs = [pg_pool.submit(_build_single_page_task, idx, pg) for idx, pg in enumerate(pages, start=1)]
+                for fut in concurrent.futures.as_completed(futs):
+                    if not self._is_alive(sid, abort_ev):
+                        return False, "কাজটি বাতিল করা হয়েছে।", has_src
+                    res_p = fut.result()
+                    if res_p is None:
+                        return False, "কাজটি বাতিল করা হয়েছে।", has_src
+                    p_idx, p_route, p_files = res_p
+                    written_pg = self._write_parsed_frontend_files(p_files, frontend_dir, has_src)
+                    done_cnt += 1
+                    self._subtitle(f"পেজ তৈরি সম্পন্ন ({done_cnt}/{total_pages}): {p_route}")
+                    print(f"[WEB_BUILDER PARALLEL PAGE {p_idx}/{total_pages}] {p_route} -> {written_pg}")
 
         # ৩গ. ১-বাই-১ স্মার্ট অটো-ডিবাগার (API Contract-সহ!)
         debug_context = f"{api_contract}\n\nSEED_DATA tables:\n{seed_schema}\nSITE_IMAGES keys: {json.dumps(img_keys)}"
@@ -1200,14 +1592,21 @@ export default function RootLayout({{ children }}) {{
         abort_ev: threading.Event | None = None,
     ) -> tuple[bool, str]:
         self._badge("VERIFY ✅")
-        self._subtitle("আইকন ও Next.js বিল্ড যাচাই করছি...")
+        self._subtitle("পিসিতেই $0 অটো-চেক ও Next.js বিল্ড যাচাই করছি...")
 
-        # বিল্ডের আগেই ভুয়া lucide-react আইকন সস্তা Logic মডেল দিয়ে ঠিক করা
+        # বিল্ডের আগেই $0 খরচে কমন ভুল (AbortError, অচেনা আইকন, ইমপোর্ট, গেম layout) ঠিক করা
+        self._local_zero_credit_autofix(frontend_dir, has_src, blueprint)
+
+        # যদি এখনো কোনো ভুয়া lucide আইকন থাকে, তবেই কেবল শেষ উপায়ে Logic মডেলে যাবে
         icon_err, icon_files = self._check_lucide_imports(frontend_dir, has_src)
+        if icon_err and icon_files:
+            # আগে আরেকবার $0 ফিক্সার চালিয়ে চেক করা
+            self._local_zero_credit_autofix(frontend_dir, has_src, blueprint, build_err=icon_err)
+            icon_err, icon_files = self._check_lucide_imports(frontend_dir, has_src)
         if icon_err and icon_files:
             print(f"[WEB_BUILDER ICON CHECK]\n{icon_err}")
             self._subtitle("অচেনা আইকন ধরা পড়েছে, ঠিক করছি...")
-            for fp in icon_files[:4]:
+            for fp in icon_files[:2]:
                 rel = str(fp.relative_to(frontend_dir)).replace("\\", "/")
                 if rel.startswith("src/"):
                     rel = rel[len("src/"):]
@@ -1230,26 +1629,36 @@ export default function RootLayout({{ children }}) {{
                 elif raw_ifx.strip():
                     fp.write_text(wa.sanitize_code_for_path(rel, raw_ifx), encoding="utf-8")
 
+        paid_retries = 0
         for attempt in range(4):
             if not self._is_alive(sid, abort_ev):
                 return False, "কাজটি বাতিল করা হয়েছে।"
 
             ok_build, build_out = self._run_cmd_non_interactive(["npm", "run", "build"], cwd=frontend_dir, timeout=180)
             if ok_build:
-                print(f"[WEB_BUILDER V4] Frontend build PASSED (attempt {attempt + 1}).")
+                print(f"[WEB_BUILDER V4] Frontend build PASSED (attempt {attempt + 1}, paid_fixes={paid_retries}).")
                 return True, "বিল্ড সফল।"
 
-            clean_err = self._clean_build_error(build_out, max_chars=2600)
+            clean_err = self._clean_build_error(build_out, max_chars=2400)
             print(f"[WEB_BUILDER BUILD FAIL #{attempt + 1}]\n{clean_err[-1400:]}")
-            if attempt == 3:
-                return False, f"৩ বার চেষ্টা করেও ফ্রন্টএন্ড বিল্ড এরর ঠিক হয়নি: {clean_err[-260:]}"
 
-            # ১ম চেষ্টায় সস্তা logic মডেল, ২য়-৩য় চেষ্টায় high UI মডেল
-            debug_role = "logic" if attempt == 0 else "ui"
-            debug_tier = quality if attempt == 0 else "high"
-            self._badge(f"DEBUG ({attempt + 1}/3) 🔧")
+            # ১ম চেষ্টা: পেইড AI না ডেকে আগে $0 লোকাল অটো-ফিক্সার চালানো!
+            if self._local_zero_credit_autofix(frontend_dir, has_src, blueprint, build_err=clean_err) > 0:
+                self._subtitle("লোকাল অটো-ফিক্সার এরর ধরেছে ($0 খরচ), আবার বিল্ড দিচ্ছি...")
+                continue
+
+            if paid_retries >= 2 or attempt == 3:
+                return False, f"বিল্ড এরর ঠিক হয়নি: {clean_err[-240:]}"
+
+            paid_retries += 1
+            # ১ম পেইড ফিক্সে সস্তা logic মডেল, ২য় বারেই কেবল high UI মডেল
+            debug_role = "logic" if paid_retries == 1 else "ui"
+            debug_tier = quality if paid_retries == 1 else "high"
+            self._badge(f"DEBUG ({paid_retries}/2) 🔧")
 
             err_files = self._extract_error_files(build_out, frontend_dir, has_src)
+            if paid_retries == 1 and len(err_files) > 1:
+                err_files = err_files[:1]
             print(f"[WEB_BUILDER DEBUG TARGETS] {[p.name for p in err_files]} | role={debug_role} | tier={debug_tier}")
 
             for f_idx, fpath in enumerate(err_files, start=1):
@@ -1266,7 +1675,7 @@ export default function RootLayout({{ children }}) {{
                 fix_prompt = (
                     f"Fix the Next.js 16 (JavaScript) error ONLY in `{rel}` for '{blueprint.get('brand_name')}'.\n"
                     "Keep all `@/lib/seedData`, `@/lib/siteImages`, and API calls working.\n\n"
-                    f"PROJECT DATA & API CONTEXT:\n{debug_context[:2000]}\n\n"
+                    f"PROJECT DATA & API CONTEXT:\n{debug_context[:1800]}\n\n"
                     f"BUILD ERROR:\n{clean_err}\n\n"
                     f"--- CURRENT BROKEN FILE: {rel} ---\n{current_code}\n\n"
                     f"Return ONLY the complete, fixed `{rel}` wrapped in ===FILE: {rel}=== ... ===END_FILE=== markers."
@@ -1276,17 +1685,17 @@ export default function RootLayout({{ children }}) {{
                     user_prompt=fix_prompt,
                     quality=debug_tier,
                     role=debug_role,
-                    max_tokens=14000,
+                    max_tokens=12000,
                     expect_json=False,
                     temperature=0.1,
                 )
                 fixed_blocks = wa.parse_file_blocks(raw_fix)
                 if fixed_blocks:
                     patched = self._write_parsed_frontend_files(fixed_blocks, frontend_dir, has_src)
-                    print(f"[WEB_BUILDER DEBUG PATCH #{attempt + 1}] Fixed {rel} -> {patched}")
+                    print(f"[WEB_BUILDER DEBUG PATCH #{paid_retries}] Fixed {rel} -> {patched}")
                 elif raw_fix.strip():
                     fpath.write_text(wa.sanitize_code_for_path(rel, raw_fix), encoding="utf-8")
-                    print(f"[WEB_BUILDER DEBUG PATCH #{attempt + 1}] Direct fixed {rel}")
+                    print(f"[WEB_BUILDER DEBUG PATCH #{paid_retries}] Direct fixed {rel}")
 
         return False, "ফ্রন্টএন্ড বিল্ড সফল হয়নি।"
 
@@ -1411,6 +1820,9 @@ Custom ports: start_site.bat 3015 5015
             time.sleep(0.6)
         return False, last_status
 
+    def shutdown(self):
+        self._stop_previous_servers()
+
     def _stop_previous_servers(self):
         for p in self._running_procs:
             try:
@@ -1428,35 +1840,181 @@ Custom ports: start_site.bat 3015 5015
             except Exception:
                 pass
         self._running_procs.clear()
-        time.sleep(0.35)
+
+        # আগের কোনো সেশন থেকে JARVIS_Websites ফোল্ডারের পুরোনো Node সার্ভার আটকে থাকলে তাও পরিষ্কার করা
+        try:
+            import psutil
+
+            my_pid = os.getpid()
+            killed = 0
+            for proc in psutil.process_iter(["pid", "name", "cmdline", "cwd"]):
+                try:
+                    if proc.info["pid"] == my_pid:
+                        continue
+                    nm = (proc.info.get("name") or "").lower()
+                    if nm not in ("node.exe", "node"):
+                        continue
+                    cmd = " ".join(proc.info.get("cmdline") or []).lower()
+                    cwd = (proc.info.get("cwd") or "").lower()
+                    if "jarvis_websites" in cmd or "jarvis_websites" in cwd:
+                        proc.kill()
+                        killed += 1
+                except Exception:
+                    continue
+            if killed > 0:
+                print(f"[WEB_BUILDER CLEANUP] Closed {killed} leftover JARVIS_Websites node server(s).")
+        except Exception:
+            pass
+
+        time.sleep(0.4)
+
+    def _list_project_dirs_sorted(self) -> list[Path]:
+        """ডেস্কটপের JARVIS_Websites-এর সব সাইট নতুন থেকে পুরোনো ক্রমে দেয়।"""
+        root = (
+            getattr(self, "projects_root", None)
+            or getattr(self, "websites_dir", None)
+            or (Path.home() / "Desktop" / "JARVIS_Websites")
+        )
+        if not root.exists():
+            return []
+        dirs = [
+            d for d in root.iterdir()
+            if d.is_dir() and ((d / "frontend").exists() or (d / "backend").exists())
+        ]
+        dirs.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        return dirs
 
     def _find_project_dir(self, query: str = "") -> Path | None:
-        if not self.websites_dir.exists():
+        """নাম, 'আগেরটা/previous', 'শেষ থেকে ৩ নাম্বার/third-last', বা 'সবচেয়ে পুরোনো/oldest' — সব নিখুঁতভাবে খুঁজে দেয়।"""
+        projs = self._list_project_dirs_sorted()
+        if not projs:
             return None
-        projects = [
-            d for d in self.websites_dir.iterdir()
-            if d.is_dir() and (d / "frontend").exists() and (d / "backend").exists()
+
+        raw_q = (query or "").strip()
+        if not raw_q:
+            return projs[0]
+
+        low = raw_q.lower().strip()
+        bn_trans = str.maketrans("০১২৩৪৫৬৭৮৯", "0123456789")
+        low_num = low.translate(bn_trans)
+
+        # ১. একদম সঠিক ফোল্ডার নাম মিললে সরাসরি সেটাই (যেমন auntora-bhadra-portfolio-2)
+        for d in projs:
+            if d.name.lower() == low:
+                return d
+
+        # বর্তমানে চালু থাকা সাইটের ইনডেক্স বের করা (যদি থাকে)
+        active_idx = -1
+        act = getattr(self, "active_project_dir", None)
+        if act is not None:
+            try:
+                act_res = Path(act).resolve()
+                for idx, d in enumerate(projs):
+                    if d.resolve() == act_res:
+                        active_idx = idx
+                        break
+            except Exception:
+                pass
+
+        # ২. সংখ্যা বা ক্রম (যেমন third-last, 3rd, ৩ নাম্বার, দুই নাম্বার, চতুর্থ)
+        ord_words = [
+            (("second", "2nd", "দ্বিতীয়", "দ্বিতীয়", "দুই"), 2),
+            (("third", "3rd", "তৃতীয়", "তৃতীয়", "তিন"), 3),
+            (("fourth", "4th", "চতুর্থ", "চার"), 4),
+            (("fifth", "5th", "পঞ্চম", "পাঁচ"), 5),
+            (("sixth", "6th", "ষষ্ঠ", "ছয়", "ছয়"), 6),
+            (("seventh", "7th", "সপ্তম", "সাত"), 7),
+            (("eighth", "8th", "অষ্টম", "আট"), 8),
+            (("ninth", "9th", "নবম", "নয়", "নয়"), 9),
+            (("tenth", "10th", "দশম", "দশ"), 10),
         ]
-        if not projects:
-            return None
+        ord_context_cues = (
+            "last", "latest", "recent", "from last", "previous", "before", "older",
+            "নম্বর", "নাম্বার", "তম", "শেষ থেকে", "আগের", "আগে", "nd", "rd", "th",
+        )
+        has_ord_cue = any(c in low_num for c in ord_context_cues)
 
-        q = (query or "").strip().lower()
-        if not q:
-            if self.active_project_dir and self.active_project_dir.exists():
-                return self.active_project_dir
-            projects.sort(key=lambda d: d.stat().st_mtime, reverse=True)
-            return projects[0]
+        picked_rank = None
+        for keys, val in ord_words:
+            if any(k in low_num for k in keys):
+                picked_rank = val
+                break
 
-        q_slug = wa.slugify_name(q, fallback="")
-        for d in projects:
-            if d.name.lower() == q or (q_slug and d.name.lower() == q_slug):
+        if picked_rank is None:
+            m_pure = re.fullmatch(r"#?(\d{1,2})", low_num)
+            if m_pure:
+                picked_rank = int(m_pure.group(1))
+            elif has_ord_cue:
+                m_any = re.search(r"\b(\d{1,2})(?:st|nd|rd|th)?\b", low_num)
+                if m_any:
+                    picked_rank = int(m_any.group(1))
+
+        if picked_rank is not None and picked_rank >= 1:
+            # 'first / প্রথম' (without last) মানে সবচেয়ে পুরোনো, নাহলে নতুন দিক থেকে N-তম
+            if picked_rank == 1 and any(k in low_num for k in ("oldest", "সবচেয়ে পুরোনো", "সবচেয়ে পুরোনো", "একদম প্রথম")):
+                return projs[-1]
+            target_idx = min(picked_rank - 1, len(projs) - 1)
+            return projs[target_idx]
+
+        # ৩. 'আগেরটা / previous / তার আগের সাইট' -> বর্তমানে চালু সাইটের ঠিক আগেরটা (নাহলে ২ নাম্বার)
+        prev_cues = (
+            "previous", "prev", "before", "earlier", "prior", "older",
+            "আগের", "তার আগের", "এর আগের", "আগেরটা", "আগেরটি",
+        )
+        if any(c in low_num for c in prev_cues):
+            if active_idx >= 0:
+                return projs[min(active_idx + 1, len(projs) - 1)]
+            return projs[min(1, len(projs) - 1)]
+
+        # ৪. 'পরেরটা / next' -> বর্তমানে চালু সাইটের ঠিক পরের নতুনটা
+        if any(c in low_num for c in ("next", "newer", "পরের", "পরেরটা", "পরেরটি")):
+            if active_idx > 0:
+                return projs[active_idx - 1]
+            return projs[0]
+
+        # ৫. 'সবচেয়ে পুরোনো / oldest / প্রথমটা'
+        if any(c in low_num for c in ("oldest", "earliest", "first-ever", "সবচেয়ে পুরোনো", "সবচেয়ে পুরোনো", "একদম প্রথম", "প্রথম সাইট")):
+            return projs[-1]
+
+        # ৬. 'সর্বশেষ / latest / newest'
+        if any(c in low_num for c in ("latest", "newest", "last", "সর্বশেষ", "শেষের", "সবচেয়ে নতুন", "সবচেয়ে নতুন")):
+            return projs[0]
+
+        # ৭. নামের অংশ বা টোকেন মিলিয়ে খোঁজা (বাংলা-ইংরেজি ম্যাপসহ)
+        bn_to_en = {
+            "পোর্টফোলিও": "portfolio",
+            "রেস্টুরেন্ট": "restaurant",
+            "নিউজ": "news",
+            "টিক-ট্যাক-টো": "tictactoe",
+            "টিকট্যাকটো": "tictactoe",
+            "কফি": "coffee",
+            "ওয়েদার": "weather",
+            "ওয়েদার": "weather",
+            "অন্তরা": "auntora",
+        }
+        norm_q = low
+        for bk, ev in bn_to_en.items():
+            norm_q = norm_q.replace(bk, ev)
+
+        # সরাসরি সাবস্ট্রিং ম্যাচ
+        for d in projs:
+            if norm_q in d.name.lower():
                 return d
-        for d in projects:
-            if q in d.name.lower() or (q_slug and q_slug in d.name.lower()):
-                return d
 
-        projects.sort(key=lambda d: d.stat().st_mtime, reverse=True)
-        return projects[0]
+        tokens = [t for t in re.split(r"[^a-z0-9]+", norm_q) if len(t) >= 2]
+        if tokens:
+            best_dir = None
+            best_score = 0
+            for d in projs:
+                dn = d.name.lower()
+                score = sum(1 for t in tokens if t in dn)
+                if score > best_score:
+                    best_score = score
+                    best_dir = d
+            if best_dir is not None and best_score > 0:
+                return best_dir
+
+        return projs[0]
 
     def launch_project(
         self,
@@ -1505,7 +2063,19 @@ Custom ports: start_site.bat 3015 5015
 
         node_bin = self._resolve_tool("node") or "node"
         npm_bin = self._resolve_tool("npm") or "npm"
-        new_console = getattr(subprocess, "CREATE_NEW_CONSOLE", 0) if os.name == "nt" else 0
+        spawn_flags = WIN_NO_WINDOW if os.name == "nt" else 0
+
+        # পুরোনো আটকে থাকা Next.js লক ফাইল থাকলে মুছে ফেলা (নাহলে next dev সাথে সাথে বন্ধ হয়ে যায়)
+        for stale_lock in (
+            project_dir / "frontend" / ".next" / "dev" / "lock",
+            project_dir / "frontend" / ".next" / "lock",
+        ):
+            if stale_lock.exists():
+                try:
+                    stale_lock.unlink()
+                    print(f"[WEB_BUILDER CLEANUP] Removed stale lock: {stale_lock.name}")
+                except Exception:
+                    pass
 
         back_env = dict(os.environ)
         back_env["PORT"] = str(chosen_back)
@@ -1515,30 +2085,54 @@ Custom ports: start_site.bat 3015 5015
         front_env["PORT"] = str(chosen_front)
         front_env["NEXT_PUBLIC_API_URL"] = f"http://localhost:{chosen_back}"
 
+        be_log = project_dir / ".jarvis_backend.log"
+        fe_log = project_dir / ".jarvis_frontend.log"
+
+        def _tail_log(lp: Path, max_lines: int = 12) -> str:
+            try:
+                if lp.exists():
+                    ls = lp.read_text(encoding="utf-8", errors="ignore").splitlines()
+                    return "\n".join(ls[-max_lines:]).strip()
+            except Exception:
+                pass
+            return ""
+
         try:
-            p_back = subprocess.Popen(
-                [node_bin, "server.js"],
-                cwd=str(project_dir / "backend"),
-                env=back_env,
-                creationflags=new_console,
-            )
+            with open(be_log, "w", encoding="utf-8", errors="ignore") as bf:
+                p_back = subprocess.Popen(
+                    [node_bin, "server.js"],
+                    cwd=str(project_dir / "backend"),
+                    env=back_env,
+                    stdout=bf,
+                    stderr=subprocess.STDOUT,
+                    creationflags=spawn_flags,
+                )
             self._running_procs.append(p_back)
 
-            if not self._wait_for_backend(p_back, chosen_back, timeout=12.0):
+            if not self._wait_for_backend(p_back, chosen_back, timeout=14.0):
+                b_tail = _tail_log(be_log)
+                if b_tail:
+                    print(f"[WEB_BUILDER BACKEND LOG]\n{b_tail}")
                 self._stop_previous_servers()
                 return False, f"ব্যাকএন্ড সার্ভার পোর্ট {chosen_back}-এ চালু হতে পারেনি।"
 
-            p_front = subprocess.Popen(
-                [npm_bin, "run", "dev", "--", "-p", str(chosen_front)],
-                cwd=str(project_dir / "frontend"),
-                env=front_env,
-                creationflags=new_console,
-            )
+            with open(fe_log, "w", encoding="utf-8", errors="ignore") as ff:
+                p_front = subprocess.Popen(
+                    [npm_bin, "run", "dev", "--", "-p", str(chosen_front)],
+                    cwd=str(project_dir / "frontend"),
+                    env=front_env,
+                    stdout=ff,
+                    stderr=subprocess.STDOUT,
+                    creationflags=spawn_flags,
+                )
             self._running_procs.append(p_front)
 
             self._subtitle(f"http://localhost:{chosen_front} রেডি হওয়ার জন্য অপেক্ষা করছি...")
-            ok_front, status_code = self._wait_for_frontend(p_front, chosen_front, timeout=35.0)
+            ok_front, status_code = self._wait_for_frontend(p_front, chosen_front, timeout=45.0)
             if not ok_front:
+                f_tail = _tail_log(fe_log)
+                if f_tail:
+                    print(f"[WEB_BUILDER FRONTEND LOG]\n{f_tail}")
                 self._stop_previous_servers()
                 if status_code >= 500:
                     return False, f"ফ্রন্টএন্ড পেজে কোড এরর (HTTP {status_code}) পাওয়া গেছে।"
@@ -1549,6 +2143,35 @@ Custom ports: start_site.bat 3015 5015
             self.active_back_port = chosen_back
 
             url = f"http://localhost:{chosen_front}"
+            if runtime_verifier is not None:
+                is_game_site = (
+                    bool((bp_data or {}).get("is_game", False))
+                    or ("game" in str((bp_data or {}).get("project_kind", "")).lower())
+                    or str((bp_data or {}).get("game_mode", "none")).lower() not in ("", "none")
+                )
+                self._subtitle("ব্রাউজারে খোলার আগে হোম ও অ্যাডমিন পেজ যাচাই করছি ($0)...")
+                ok_rt, rt_issues = runtime_verifier.verify_live_site(
+                    url,
+                    f"http://localhost:{chosen_back}",
+                    is_game=is_game_site,
+                )
+                if ok_rt:
+                    print(f"[WEB_BUILDER HEALTH CHECK] PASS -> {url} (game={is_game_site})")
+                else:
+                    print(f"[WEB_BUILDER HEALTH WARN] {rt_issues}")
+                    fe_dir = project_dir / "frontend"
+                    has_src_chk = (fe_dir / "src" / "app").exists()
+                    if self._local_zero_credit_autofix(fe_dir, has_src_chk, bp_data or {}) > 0:
+                        time.sleep(2.0)
+                        ok_rt, rt_issues = runtime_verifier.verify_live_site(
+                            url,
+                            f"http://localhost:{chosen_back}",
+                            is_game=is_game_site,
+                        )
+                        print(f"[WEB_BUILDER HEALTH RECHECK] ok={ok_rt} issues={rt_issues}")
+                    if not ok_rt and any("Page / " in x for x in rt_issues):
+                        self._stop_previous_servers()
+                        return False, f"পেজ চালুর সময় রানটাইম এরর ধরা পড়েছে: {rt_issues[0]}"
             webbrowser.open(url)
 
             if front_shifted and port:
@@ -1696,3 +2319,77 @@ Custom ports: start_site.bat 3015 5015
     def undo_last_edit(self, project_query: str = "") -> tuple[bool, str]:
         import web_editor
         return web_editor.undo_last_website_edit(builder=self, project_query=project_query)
+    def export_project_zip(self, project_query: str = "") -> tuple[bool, str]:
+        """node_modules ও .next বাদ দিয়ে হালকা, শেয়ার করার মতো ZIP ফাইল ডেস্কটপে সেভ করে ($0 খরচ)।"""
+        import zipfile
+
+        project_dir = self._find_project_dir(project_query)
+        if project_dir is None:
+            return False, "এক্সপোর্ট করার মতো কোনো ওয়েবসাইট প্রজেক্ট পাওয়া যায়নি।"
+
+        out_dir = Path.home() / "Desktop" / "JARVIS_Exports"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        zip_path = out_dir / f"{project_dir.name}.zip"
+
+        skip_dirs = {"node_modules", ".next", ".git", ".jarvis_backups", "__pycache__", "dist", "build"}
+        file_cnt = 0
+        try:
+            with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for fp in project_dir.rglob("*"):
+                    if not fp.is_file():
+                        continue
+                    rel = fp.relative_to(project_dir)
+                    if any(part in skip_dirs for part in rel.parts):
+                        continue
+                    zf.write(fp, arcname=str(Path(project_dir.name) / rel))
+                    file_cnt += 1
+            size_kb = max(1, int(zip_path.stat().st_size / 1024))
+            return True, (
+                f"'{project_dir.name}' প্রজেক্টের {file_cnt}টি ফাইল নিয়ে মাত্র {size_kb} কিলোবাইটের "
+                f"হালকা জিপ ফাইল ডেস্কটপের JARVIS_Exports ফোল্ডারে সেভ করে দিয়েছি।"
+            )
+        except Exception as e:
+            return False, f"জিপ বানাতে একটু সমস্যা হয়েছে: {str(e)[:100]}"
+
+    def get_phone_share_info(self) -> tuple[bool, str]:
+        """একই Wi-Fi-এ ফোন বা অন্য ডিভাইস থেকে চালু থাকা সাইট দেখার লিংক বের করে ($0 খরচ)।"""
+        import socket
+
+        if not getattr(self, "active_front_port", 0):
+            return False, "এখন কোনো ওয়েবসাইট চালু নেই। আগে কোনো সাইট চালু করো, তারপর ফোনের লিংক দিচ্ছি।"
+
+        lan_ip = "127.0.0.1"
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.connect(("8.8.8.8", 80))
+            lan_ip = s.getsockname()[0]
+            s.close()
+        except Exception:
+            pass
+
+        port = int(self.active_front_port)
+        url = f"http://{lan_ip}:{port}"
+        proj_name = self.active_project_dir.name if getattr(self, "active_project_dir", None) else "সাইটটি"
+        print(f"[JARVIS PHONE SHARE] {proj_name} -> {url}")
+        return True, f"একই ওয়াই-ফাইয়ে থাকা ফোনের ব্রাউজারে {url} লিখলেই '{proj_name}' সরাসরি দেখতে পারবে। লিংকটা স্ক্রিনেও দেখিয়ে দিয়েছি।"
+
+    def list_saved_projects(self) -> tuple[bool, str]:
+        """ডেস্কটপের JARVIS_Websites ফোল্ডারে সেভ থাকা সব সাইটের তালিকা দেয় ($0 খরচ)।"""
+        root = getattr(self, "projects_root", None) or (Path.home() / "Desktop" / "JARVIS_Websites")
+        if not root.exists():
+            return False, "ডেস্কটপের JARVIS_Websites ফোল্ডারে এখনো কোনো ওয়েবসাইট সেভ করা নেই।"
+
+        projs = [
+            d for d in sorted(root.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True)
+            if d.is_dir() and ((d / "frontend").exists() or (d / "backend").exists())
+        ]
+        if not projs:
+            return False, "এখনো কোনো ওয়েবসাইট প্রজেক্ট তৈরি করা হয়নি।"
+
+        names = [p.name for p in projs[:6]]
+        print("[JARVIS SAVED PROJECTS]", ", ".join(p.name for p in projs))
+        joined = ", ".join(names)
+        extra = f" (আরও {len(projs) - 6}টি আছে)" if len(projs) > 6 else ""
+        return True, f"তোমার ডেস্কটপে মোট {len(projs)}টি সাইট সেভ আছে: {joined}{extra}। যেকোনোটার নাম বলে চালু করতে বললেই খুলে দেবো।"
+
+

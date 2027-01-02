@@ -1,3 +1,13 @@
+try:
+    import credit_tracker
+except Exception:
+    credit_tracker = None
+
+try:
+    import jarvis_fx
+except Exception:
+    jarvis_fx = None
+
 import base64
 import concurrent.futures
 import ctypes
@@ -143,7 +153,7 @@ PLANNER_SYSTEM_PROMPT = """তুমি JARVIS (Mark XIII-Universal)—অন্
 
 --- ৬. মাল্টি-পেজ ওয়েবসাইট বিল্ডার ও লাইভ এডিটর (Next.js + Express + SQLite) ---
 39. {"action": "build_website", "prompt": "ইউজার যেমন ওয়েবসাইট চেয়েছে তার সম্পূর্ণ বিবরণ (আগের মেসেজের টপিকসহ)", "site_name": "নির্দিষ্ট ব্র্যান্ড নাম বললে, নাহলে খালি", "style_hint": "কোনো রঙ বা ডিজাইন স্টাইল বললে, নাহলে খালি", "language": "auto/bn/en", "quality": "medium অথবা high", "auto_launch": true, "port": 0}
-40. {"action": "open_site_project", "project": "আগে বানানো সাইটের নাম (খালি রাখলে সর্বশেষ বানানো সাইট চালু করবে)", "port": 0, "backend_port": 0}
+40. {"action": "open_site_project", "project": "আগে বানানো সাইটের সঠিক ফোল্ডার নাম (নিচের সেভ করা তালিকা দেখে বসাও; 'previous' বা 'third-last'-ও বোঝে; এর জন্য কখনো analyze_screen বা স্ক্রিনশট নেবে না!)", "port": 0, "backend_port": 0}
 41. {"action": "edit_website", "instruction": "ঠিক কোন লেখা, ছবি, রঙ, বাটন বা পেজ বদলাতে হবে তার স্পষ্ট বিবরণ", "project": "কোন সাইট এডিট করবে (খালি রাখলে এখন চালু বা সর্বশেষ সাইট)", "image_query": "অনলাইন থেকে নতুন ছবি আনতে হলে ইংরেজি সার্চ শব্দ, নাহলে খালি", "local_image": "ইউজারের পিসির ছবির নাম যেমন shop.jpg বললে, নাহলে খালি", "quality": "medium অথবা high"}
 42. {"action": "undo_website_edit", "project": "কোন সাইটের শেষ এডিট বাতিল করবে (খালি রাখলে সর্বশেষ সাইট)"}"""
 
@@ -281,9 +291,20 @@ QUALITY_ONLY_WORDS = {
 }
 
 
-def clean_for_tts(s: str) -> str:
-    s = re.sub(r"[*_\x60#~>|]", "", s or "")
-    return re.sub(r"\s+", " ", s).strip()
+def clean_for_tts(text: str) -> str:
+    t = (text or "").strip()
+    if not t:
+        return ""
+    if t.startswith("{") and ('"reply"' in t or '"steps"' in t):
+        m = re.search(r'"reply"\s*:\s*"([^"]+)"', t)
+        t = m.group(1) if m else ""
+    code_signs = ("display:grid", "border-radius", "grid-template", "<html", "<style", "<script", "background:", "document.get")
+    if any(cs in t.lower() for cs in code_signs) or (t.count("{") >= 2 and t.count(";") >= 2):
+        return ""
+    t = re.sub(r"```[\s\S]*?```", "", t)
+    t = re.sub(r"[`*_#]+", "", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    return t
 
 
 def _safe_float(val, default: float = 0.0) -> float:
@@ -502,6 +523,114 @@ def normalize_step(step: dict) -> dict:
     return s
 
 
+
+# ---- V7: বড় কাজ (১টা) বনাম সাইড কাজ + স্মার্ট মজার সীমা-বোঝা ($0 ক্রেডিট) ----
+BIG_TASK_ACTIONS = {"build_website", "edit_website"}
+
+import unicodedata as _bn_ud
+
+
+def _bn_norm(s: str) -> str:
+    return _bn_ud.normalize("NFC", (s or "").lower().strip())
+
+
+_BUILD_VERBS = tuple(_bn_norm(x) for x in (
+    "বানাও", "বানিয়ে", "বানিয়ে", "বানায়ে", "বানায়ে", "বানাতে", "বানা",
+    "তৈরি কর", "তৈরি করে", "তৈরি", "ডেভেলপ",
+    "make ", "build ", "create ", "develop ", "clone ",
+))
+
+_IMPOSSIBLE_AAA_GAMES = tuple(_bn_norm(x) for x in (
+    "gta", "জিটিএ", "pubg", "পাবজি", "free fire", "ফ্রি ফায়ার", "ফ্রি ফায়ার",
+    "call of duty", "valorant", "fortnite", "red dead", "cyberpunk", "elden ring",
+    "ea fc", "fifa ", "100 player", "১০০ জন", "battle royale", "ব্যাটল রয়্যাল", "ব্যাটল রয়্যাল",
+    "open world city", "ওপেন ওয়ার্ল্ড", "ওপেন ওয়ার্ল্ড", "mmorpg", "aaa game",
+))
+
+_IMPOSSIBLE_MEGA_APPS = tuple(_bn_norm(x) for x in (
+    "windows os", "operating system", "অপারেটিং সিস্টেম",
+    "photoshop", "ফটোশপ", "premiere pro", "after effects", "blender",
+    "full facebook", "full instagram", "full youtube", "full uber", "full netflix",
+    "real netflix", "real amazon", "full amazon", "amazon clone", "daraz clone",
+    "আসল ফেসবুক", "আসল ইউটিউব", "আসল ইনস্টাগ্রাম", "আসল উবার", "আসল নেটফ্লিক্স", "আসল অ্যামাজন",
+    "million users", "কোটি ইউজার", "video streaming server", "banking system", "ব্যাংকিং সিস্টেম",
+))
+
+_MINI_ALLOWED_HINTS = tuple(_bn_norm(x) for x in (
+    "mini ", "মিনি ", "small ", "ছোট ", "type", "style", "মতো", "মত", "catalog", "ক্যাটালগ",
+    "demo", "ডেমো", "showcase", "portfolio", "পোর্টফোলিও", "restaurant", "রেস্টুরেন্ট", "news", "নিউজ", "সংবাদ",
+))
+
+_BIG_TASK_USER_HINTS = tuple(_bn_norm(x) for x in (
+    "ওয়েবসাইট বানা", "ওয়েবসাইট বানা", "সাইট বানা", "সাইট তৈরি", "পোর্টফোলিও বানা",
+    "গেম বানা", "গেম তৈরি", "ওয়েবসাইট এডিট", "ওয়েবসাইট এডিট", "সাইট এডিট",
+    "build website", "make website", "create website", "make a game", "build a game",
+    "create a game", "edit website", "edit the site", "new website", "another website",
+    "আরেকটা সাইট", "আরেকটা ওয়েবসাইট", "আরেকটা ওয়েবসাইট", "আরেকটা গেম", "নতুন গেম বানা",
+))
+
+
+def detect_impossible_big_request(user_text: str) -> str | None:
+    low = _bn_norm(user_text)
+    if not low:
+        return None
+    if not any(v in low for v in _BUILD_VERBS):
+        return None
+    if any(g in low for g in _IMPOSSIBLE_AAA_GAMES):
+        return (
+            "হাহা, দারুণ স্বপ্ন! তবে ওই মাপের গেম বানাতে শত শত ডেভেলপার আর কয়েক বছর সময় লাগে—"
+            "আমার ল্যাপটপটাকে একটু দয়া করো! "
+            "তার বদলে চাইলে এখনই তোমাকে ঝকঝকে একটা ৩ডি সিটি কার রেসিং বা ফাস্ট অ্যারেনা গেম বানিয়ে দিতে পারি। শুরু করবো?"
+        )
+    if any(a in low for a in _IMPOSSIBLE_MEGA_APPS):
+        hard_blocks = tuple(_bn_norm(x) for x in (
+            "windows os", "operating system", "অপারেটিং সিস্টেম",
+            "photoshop", "ফটোশপ", "banking system", "ব্যাংকিং সিস্টেম",
+            "million users", "কোটি ইউজার", "আসল অ্যামাজন", "real amazon",
+        ))
+        if any(m in low for m in _MINI_ALLOWED_HINTS) and not any(hard in low for hard in hard_blocks):
+            return None
+        return (
+            "বাহ, বড় চিন্তা! তবে কোটি ইউজারের আসল প্ল্যাটফর্ম বা ভারী সফটওয়্যার এক বসাতে বানানো আমার একার জন্য একটু বেশি হয়ে যাবে—"
+            "তাহলে তো বড় টেক কোম্পানিগুলোর চাকরি চলে যাবে! "
+            "তবে চাইলে আমি এখনই ওটার একটা দারুণ ও কাজের মিনি ওয়েব ভার্সন (যেমন নেটফ্লিক্স-স্টাইল মুভি ক্যাটালগ, ছোট রেস্টুরেন্ট বা নিউজ পোর্টাল) বানিয়ে দিতে পারি। বলো, বানাবো?"
+        )
+    return None
+
+
+def looks_like_new_big_task(user_text: str) -> bool:
+    low = _bn_norm(user_text)
+    return any(h in low for h in _BIG_TASK_USER_HINTS)
+
+
+_COOL_TECH_REPLIES = (
+    "হুম, ভেতরে ছোট একটা টেকনিক্যাল জট লেগেছে—চিন্তা নেই, লগে নোট রেখে দিয়েছি। আরেকবার বলো তো, ঠিক করে দিচ্ছি।",
+    "একটু টেকনিক্যাল ঝামেলায় কাজটা থেমে গেল—ভেতরে ঠিক করার নোট রেখেছি। আরেকবার চেষ্টা করলে দারুণভাবে করে দেবো।",
+    "সিস্টেমের ভেতরে ছোট একটা গ্লিচ এসেছে—আমি রিসেট করে নিচ্ছি। আবার বলো, এবার একদম ঠিকমতো বানিয়ে দেবো।",
+)
+
+_TECH_ERR_SIGNS = (
+    "ধাপ '", "চালাতে এরর", "is not defined", "traceback", "nameerror", "typeerror",
+    "keyerror", "attributeerror", "syntaxerror", "build_website", "edit_website",
+    "runtime error", "exit code", "npm", "sqlite", "ব্যাকএন্ড ঠিক করা", "বিল্ড করা",
+)
+
+
+def _cool_error_reply(raw_err: str) -> str:
+    txt = (raw_err or "").strip()
+    if credit_tracker is not None:
+        _ek, _ebn = credit_tracker.classify_api_error(txt)
+        if _ek in ("no_credit", "offline", "auth", "budget", "rate_limit") and _ebn:
+            return _ebn
+    if txt:
+        print(f"[JARVIS TECH ERR HIDDEN FROM VOICE] {txt[:240]}")
+    low = txt.lower()
+    if not txt or any(sig in low for sig in _TECH_ERR_SIGNS):
+        import random as _rnd
+        return _rnd.choice(_COOL_TECH_REPLIES)
+    return clean_for_tts(txt) or _COOL_TECH_REPLIES[0]
+
+
 class AIBrain:
     def __init__(self, callbacks: dict):
         self.cb = callbacks
@@ -641,6 +770,12 @@ class AIBrain:
 
     def shutdown(self):
         try:
+            wb_inst = getattr(self, 'web_builder', None)
+            if wb_inst is not None and hasattr(wb_inst, 'shutdown'):
+                wb_inst.shutdown()
+        except Exception:
+            pass
+        try:
             self.pool.shutdown(wait=False)
         except Exception:
             pass
@@ -662,6 +797,14 @@ class AIBrain:
                 f"- বর্তমানে চালু ওয়েবসাইট প্রজেক্ট: {self.web_builder.active_project_dir.name} "
                 f"(Port :{self.web_builder.active_front_port or 3000})"
             )
+        try:
+            _wb = getattr(self, "web_builder", None)
+            _saved = _wb._list_project_dirs_sorted() if (_wb is not None and hasattr(_wb, "_list_project_dirs_sorted")) else []
+            if _saved:
+                _numbered = ", ".join(f"{i}. {d.name}" for i, d in enumerate(_saved[:10], 1))
+                parts.append(f"- ডেস্কটপে সেভ করা JARVIS ওয়েবসাইট তালিকা (নতুন থেকে পুরোনো): {_numbered}")
+        except Exception:
+            pass
 
         cdp_line = cdp.get_page_context()
         if cdp_line:
@@ -696,6 +839,10 @@ class AIBrain:
         return "\n".join(parts)
 
     def _call_model_once(self, model_id: str, messages: list) -> str:
+        if credit_tracker is not None:
+            _over, _spent, _lim = credit_tracker.is_over_budget()
+            if _over:
+                raise RuntimeError(f'দৈনিক ক্রেডিট লিমিট (${_lim:.2f}) পূর্ণ হয়েছে (আজ খরচ: ${_spent:.2f})')
         extra = {
             "reasoning": {"effort": "none"},
             "provider": {"sort": "throughput"},
@@ -711,6 +858,11 @@ class AIBrain:
                 response_format={"type": "json_object"},
                 extra_body=extra,
             )
+            if credit_tracker is not None:
+                try:
+                    credit_tracker.record_usage(model_id, getattr(resp, 'usage', None), tag='brain')
+                except Exception:
+                    pass
             return (resp.choices[0].message.content or "").strip()
         except Exception as e:
             err_s = str(e).lower()
@@ -739,7 +891,7 @@ class AIBrain:
             try:
                 return fut.result(timeout=14.0)
             except concurrent.futures.TimeoutError:
-                last_err = TimeoutError(f"মডেল ({m}) ১৪ সেকেন্ডে উত্তর দেয়নি")
+                last_err = TimeoutError(f"মডেল ({m}) ১৪ সেকেন্ডে উত্তর দেয়নি")
                 print(f"[JARVIS TIMEOUT] {m}")
                 if idx + 1 < len(models):
                     self.cb["subtitle"]("প্রাইমারি মডেল ধীর, ব্যাকআপ মডেলে যাচ্ছি...")
@@ -748,6 +900,16 @@ class AIBrain:
                 last_err = e
                 root = repr(getattr(e, "__cause__", None) or e)
                 print(f"[JARVIS API ERROR] {m}: {e} | CAUSE: {root}")
+                if credit_tracker is not None:
+                    ek, ebn = credit_tracker.classify_api_error(e)
+                    if ek in ("no_credit", "offline", "auth", "budget") and ebn:
+                        raise RuntimeError(ebn) from e
+                    if ek == "rate_limit":
+                        if idx + 1 < len(models):
+                            self.cb["subtitle"]("সার্ভার ব্যস্ত, ব্যাকআপ মডেলে যাচ্ছি...")
+                            time.sleep(1.5)
+                            continue
+                        raise RuntimeError(ebn) from e
                 if idx + 1 < len(models):
                     self.cb["subtitle"]("ব্যাকআপ মডেলে চেষ্টা করছি...")
                     continue
@@ -865,6 +1027,11 @@ class AIBrain:
 
         step = normalize_step(raw_step)
         act = step.get("action", "")
+        if jarvis_fx is not None and act and act not in ("build_website", "edit_website"):
+            try:
+                jarvis_fx.trigger_power("power", f"⚡ {act.replace('_', ' ').upper()}")
+            except Exception:
+                pass
 
         if act == "gui_agent":
             goal = str(step.get("goal", "")).strip() or user_text
@@ -1352,12 +1519,148 @@ class AIBrain:
             return True
         return False
 
+    def _ensure_big_task_state(self):
+        if not hasattr(self, "_big_task_lock"):
+            self._big_task_lock = threading.Lock()
+            self._big_task_active = False
+            self._big_task_label = ""
+            self._big_task_prompt = ""
+            self._big_task_abort = None
+            self._big_task_started = 0.0
+            self.on_big_task_done = None
+            self.on_power_fx = None
+        elif not hasattr(self, "_big_task_prompt"):
+            self._big_task_prompt = ""
+
+    def is_big_task_running(self) -> bool:
+        self._ensure_big_task_state()
+        with self._big_task_lock:
+            return bool(self._big_task_active)
+
+    def get_big_task_status(self) -> str:
+        self._ensure_big_task_state()
+        with self._big_task_lock:
+            if not self._big_task_active:
+                return "এখন ব্যাকগ্রাউন্ডে কোনো বড় কাজ চলছে না। কী বানাব বলো!"
+            mins = max(1, int((time.time() - self._big_task_started) // 60))
+            secs = int((time.time() - self._big_task_started) % 60)
+            elapsed_txt = f"{mins} মিনিট" if (time.time() - self._big_task_started) >= 60 else f"{secs} সেকেন্ড"
+            return (
+                f"ব্যাকগ্রাউন্ডে '{self._big_task_label}' কাজটা প্রায় {elapsed_txt} ধরে চলছে। "
+                "শেষ হলেই আমি নিজে তোমাকে জানিয়ে দেব।"
+            )
+
+    def cancel_big_task(self) -> tuple[bool, str]:
+        self._ensure_big_task_state()
+        with self._big_task_lock:
+            if not self._big_task_active:
+                return False, "এখন কোনো বড় কাজ চলছে না।"
+            label = self._big_task_label
+            if self._big_task_abort is not None:
+                self._big_task_abort.set()
+            self._big_task_active = False
+            self._big_task_label = ""
+        return True, f"ঠিক আছে, '{label}'-এর বড় কাজটা বাতিল করে দিয়েছি।"
+
+    def _start_big_task_background(self, steps: list, start_reply: str, user_text: str):
+        self._ensure_big_task_state()
+        first_act = normalize_step(steps[0]).get("action", "build_website") if steps else "build_website"
+        label = "ওয়েবসাইট/গেম এডিট" if first_act == "edit_website" else "নতুন ওয়েবসাইট/গেম বিল্ড"
+        big_abort = threading.Event()
+
+        with self._big_task_lock:
+            self._big_task_active = True
+            self._big_task_label = label
+            self._big_task_prompt = (user_text or "").strip()[:220]
+            self._big_task_abort = big_abort
+            self._big_task_started = time.time()
+
+        def _bg_worker():
+            final_msg = ""
+            badge = "DONE ✅"
+            try:
+                if callable(self.on_power_fx):
+                    try:
+                        self.on_power_fx("coding_start", label)
+                    except Exception:
+                        pass
+                _, failures, direct_speech = self._run_steps_verified(
+                    steps,
+                    sid=-1,
+                    abort_ev=big_abort,
+                    user_text=user_text,
+                )
+                if big_abort.is_set():
+                    return
+                if failures:
+                    final_msg = _cool_error_reply(failures[0])
+                    badge = "WARN ⚠️"
+                elif direct_speech:
+                    final_msg = direct_speech
+                else:
+                    final_msg = start_reply or "বড় কাজটা সফলভাবে শেষ হয়ে গেছে!"
+            except Exception as e:
+                final_msg = _cool_error_reply(str(e))
+                badge = "WARN ⚠️"
+            finally:
+                with self._big_task_lock:
+                    if self._big_task_abort is big_abort:
+                        self._big_task_active = False
+                        self._big_task_label = ""
+                        self._big_task_prompt = ""
+                        self._big_task_abort = None
+                if callable(self.on_power_fx):
+                    try:
+                        self.on_power_fx("coding_end", badge)
+                    except Exception:
+                        pass
+
+            if final_msg and not big_abort.is_set():
+                self._append_assistant_json(final_msg, steps)
+                ltm.log_message("assistant", final_msg)
+                if callable(self.on_big_task_done):
+                    self.on_big_task_done(final_msg, badge)
+                else:
+                    self.cb["subtitle"](final_msg)
+
+        threading.Thread(target=_bg_worker, daemon=True).start()
+
     def run_plan(self, user_text: str, sid: int, abort_ev: threading.Event):
+        self._ensure_big_task_state()
         if not self.cb["is_current"](sid, abort_ev):
             return
+
+        # 1. Impossible huge game/app request -> $0 fun smart reply
+        barrier_reply = detect_impossible_big_request(user_text)
+        if barrier_reply:
+            self.cb["badge"]("SMART 🛡️")
+            self.history.append({"role": "user", "content": user_text})
+            self._append_assistant_json(barrier_reply, [])
+            ltm.log_message("user", user_text)
+            ltm.log_message("assistant", barrier_reply)
+            self.cb["speak"](sid, barrier_reply)
+            self.cb["done"](sid)
+            return
+
+        # 2. If a build is running and user asks to start ANOTHER new build (not just asking a question)
+        low_u = (user_text or "").lower()
+        asking_about_current = any(
+            q in low_u for q in ("কি বানাতে", "কী বানাতে", "বানাচ্ছ", "এটা কি", "এটা কী", "কোন টাইপ", "কতদূর", "what are you", "what did i")
+        )
+        if self.is_big_task_running() and looks_like_new_big_task(user_text) and not asking_about_current:
+            wait_msg = (
+                f"আরে, এখন তো ব্যাকগ্রাউন্ডে '{self._big_task_label}' চলছে! "
+                "একবারে আমি একটা বড় কাজই মন দিয়ে করি। এটা শেষ হলেই পরেরটায় হাত দেবো—"
+                "ততক্ষণ চাইলে ক্রোম খোলা, ফাইল এক্সপ্লোরার বা ভলিউম বদলানোর মতো ছোট কাজ বলতে পারো।"
+            )
+            self.cb["badge"]("BUSY ⏳")
+            self.cb["speak"](sid, wait_msg)
+            self.cb["done"](sid)
+            return
+
         if self.client is None:
             self.cb["state"]("idle")
-            self.cb["subtitle"](".env ফাইলে সঠিক OPENROUTER_API_KEY পাওয়া যায়নি।")
+            self.cb["subtitle"](".env ফাইলে সঠিক OPENROUTER_API_KEY পাওয়া যায়নি।")
             return
 
         self.cb["state"]("thinking")
@@ -1378,9 +1681,26 @@ class AIBrain:
                     user_text,
                     force_ui_scan=(round_idx == 1 and not observations),
                 )
+                game_routing_rule = (
+                    "জরুরি নিয়ম:\n"
+                    "১) গেম বা ওয়েবসাইট বানাতে কখনোই save_text_file দেবে না, সবসময় build_website দেবে।\n"
+                    "২) ইউজার নতুন ওয়েবসাইট (গেম নয়) বানাতে বললে এবং আগে থেকেই সিঙ্গেল-পেজ না মাল্টি-পেজ ও কোয়ালিটি (মিডিয়াম/হাই) না বলে থাকলে, কাজ শুরু করার আগে এক লাইনে সংক্ষেপে জিজ্ঞেস করো: সাইটটা সিঙ্গেল-পেজ চাও নাকি মাল্টি-পেজ, আর মিডিয়াম নাকি হাই কোয়ালিটিতে বানাবো? (বলে দিলে আর জিজ্ঞেস করবে না।)\n"
+                    "৩) ইউজার যদি কোনো জনপ্রিয় ওয়েব সার্ভিস বা অ্যাপ খুলতে বলে (যেমন ChatGPT, Gemini, Claude, Gmail, Google Drive, Excel, Docs, GitHub, Canva), তাহলে সরাসরি সেটার আসল ওয়েব লিংকে open_url দিয়ে খুলে দাও (যেমন https://chatgpt.com, https://gemini.google.com, https://claude.ai, https://mail.google.com, https://drive.google.com)।\n"
+                    "৪) উত্তর হবে সহজ মানুষের কথার মতো ছোট ও স্পষ্ট, আর প্রতিটি বাক্য অবশ্যই দাড়ি (।) দিয়ে শেষ করবে।"
+                )
+                bg_status_rule = ""
+                if self.is_big_task_running():
+                    bg_status_rule = (
+                        f"\n[লাইভ স্ট্যাটাস - খুব জরুরি]: এখন ব্যাকগ্রাউন্ডে '{self._big_task_label}' চলছে "
+                        f"(ইউজার বানাতে বলেছে: '{self._big_task_prompt}')। "
+                        "তাই এখন আর কোনোভাবেই steps-এ build_website বা edit_website দেবে না! "
+                        "ইউজার যদি এই কাজ বা গেম নিয়ে প্রশ্ন করে, শুধু স্বাভাবিক বাংলায় উত্তর দাও (steps: [])। "
+                        "আর ইউজার যদি ক্রোম, সার্চ, ওয়েবসাইট খোলা বা অন্য সাধারণ কাজ বলে, শুধু সেই সাধারণ অ্যাকশনগুলোই steps-এ দাও।"
+                    )
+
                 req_messages = [
                     self.history[0],
-                    {"role": "system", "content": full_ctx},
+                    {"role": "system", "content": full_ctx + "\n" + game_routing_rule + bg_status_rule},
                     *self.history[1:],
                 ]
                 if round_idx == 1:
@@ -1389,15 +1709,15 @@ class AIBrain:
                         req_messages.append({
                             "role": "user",
                             "content": (
-                                f"টুল থেকে পাওয়া লাইভ তথ্য নিচে দেওয়া হলো:\n{obs_blob}\n\n"
-                                "এই তথ্যের ওপর ভিত্তি করে অন্তরাকে স্বাভাবিক, স্পষ্ট ও ঝরঝরে কথ্য বাংলায় চূড়ান্ত উত্তর দাও। "
+                                f"টুল থেকে পাওয়া লাইভ তথ্য নিচে দেওয়া হলো:\n{obs_blob}\n\n"
+                                "এই তথ্যের ওপর ভিত্তি করে স্বাভাবিক, স্পষ্ট ও ঝরঝরে কথ্য বাংলায় চূড়ান্ত উত্তর দাও। "
                                 'অবশ্যই বৈধ JSON দাও: {"reply": "...", "steps": [], "need_followup": false}'
                             ),
                         })
                     else:
                         req_messages.append({
                             "role": "user",
-                            "content": "আগের ধাপগুলো সম্পন্ন হয়েছে। এখন বাকি কাজ শেষ করো (need_followup: false দাও)।",
+                            "content": "আগের ধাপগুলো সম্পন্ন হয়েছে। এখন বাকি কাজ শেষ করো (need_followup: false দাও)।",
                         })
 
                 raw_out = self._call_with_hard_timeout(req_messages, sid, abort_ev)
@@ -1412,7 +1732,7 @@ class AIBrain:
                     print(f"[JARVIS RAW NON-JSON] {raw_out[:140]}")
                 print(f"[JARVIS PLAN R{round_idx+1}] JSON={valid_json} | Steps={len(steps)} | Reply='{reply[:70]}' | RawSteps={steps}")
 
-                if round_idx == 0 and not steps and self._looks_like_unfulfilled_promise(user_text, reply, valid_json):
+                if round_idx == 0 and not steps and self._looks_like_unfulfilled_promise(user_text, reply, valid_json) and not self.is_big_task_running():
                     print("[JARVIS LIE-DETECTOR] Promised action with empty steps! Forcing executable JSON...")
                     retry_msgs = [
                         *req_messages,
@@ -1421,10 +1741,7 @@ class AIBrain:
                             "role": "user",
                             "content": (
                                 "তুমি কাজের কথা বলেছ কিন্তু \"steps\" খালি রেখেছ! "
-                                "কোনো প্লেইন টেক্সট ছাড়াই বৈধ JSON দাও যেখানে \"steps\"-এ আসল অ্যাকশন থাকবে "
-                                '(যেমন gui_agent, visual_click, visual_type, video_control, seek_timestamp, '
-                                'save_text_file, set_reminder, run_routine, system_health, build_website, '
-                                'open_site_project, edit_website, undo_website_edit, open_url)।'
+                                "কোনো প্লেইন টেক্সট ছাড়াই বৈধ JSON দাও যেখানে \"steps\"-এ আসল অ্যাকশন থাকবে।"
                             ),
                         },
                     ]
@@ -1436,6 +1753,80 @@ class AIBrain:
                             reply = clean_for_tts(plan.get("reply", "")) or reply
                             steps = plan.get("steps", [])
                             print(f"[JARVIS LIE-DETECTOR FIXED] Steps={len(steps)} | RawSteps={steps}")
+
+                # Rescue HTML game saved via save_text_file -> build_website (only if no build is running)
+                raw_low = (raw_out or "").lower()
+                tried_html_save = (
+                    not self.is_big_task_running()
+                    and (
+                        any(
+                            isinstance(s, dict)
+                            and normalize_step(s).get("action") == "save_text_file"
+                            and (
+                                ".html" in str(s.get("filename", "")).lower()
+                                or any(g in str(s.get("filename", "")).lower() for g in ("game", "tic", "snake", "play"))
+                            )
+                            for s in steps
+                        )
+                        or (
+                            not valid_json
+                            and '"save_text_file"' in raw_low
+                            and any(g in (raw_low + " " + low_u) for g in ("game", "গেম", "tic", "টিক", "snake", "html", "খেলা"))
+                        )
+                    )
+                )
+                if tried_html_save:
+                    print("[JARVIS GAME RESCUE] Rerouting game from save_text_file -> build_website!")
+                    steps = [{
+                        "action": "build_website",
+                        "prompt": user_text,
+                        "site_name": "",
+                        "style_hint": "clean polished playable offline & multiplayer game",
+                        "language": "auto",
+                        "quality": "medium",
+                        "auto_launch": True,
+                        "port": 0,
+                    }]
+                    reply = "দারুণ! আমি তোমার গেমটা সুন্দর করে বানিয়ে দিচ্ছি—শেষ হলেই ব্রাউজারে সরাসরি অফলাইনে খেলতে পারবে।"
+
+                has_big_step = any(
+                    isinstance(s, dict) and normalize_step(s).get("action") in BIG_TASK_ACTIONS
+                    for s in steps
+                )
+                if has_big_step:
+                    if self.is_big_task_running():
+                        # Strip duplicate build_website/edit_website so side tasks or Q&A still work!
+                        side_steps = [
+                            s for s in steps
+                            if not (isinstance(s, dict) and normalize_step(s).get("action") in BIG_TASK_ACTIONS)
+                        ]
+                        if side_steps:
+                            steps = side_steps
+                        elif reply and not looks_like_new_big_task(user_text):
+                            self._append_assistant_json(reply, [])
+                            ltm.log_message("assistant", reply)
+                            self.cb["badge"]("CHAT 💬")
+                            self.cb["speak"](sid, reply)
+                            self.cb["done"](sid)
+                            return
+                        else:
+                            wait_msg = (
+                                f"একটু অপেক্ষা করো—ব্যাকগ্রাউন্ডে '{self._big_task_label}' চলছে। "
+                                "ওটা শেষ হলেই নতুনটা বানাবো, ততক্ষণ ছোট অন্য কাজ বলতে পারো।"
+                            )
+                            self.cb["badge"]("BUSY ⏳")
+                            self.cb["speak"](sid, wait_msg)
+                            self.cb["done"](sid)
+                            return
+                    else:
+                        ack_msg = reply or "বড় কাজটা ব্যাকগ্রাউন্ডে শুরু করে দিয়েছি! এর ফাঁকে চাইলে ক্রোম খোলা বা ভলিউমের মতো ছোট কাজও বলতে পারো।"
+                        self._append_assistant_json(ack_msg, steps)
+                        ltm.log_message("assistant", ack_msg)
+                        self.cb["badge"]("BIG TASK 🛠️")
+                        self._start_big_task_background(steps, ack_msg, user_text)
+                        self.cb["speak"](sid, ack_msg)
+                        self.cb["done"](sid)
+                        return
 
                 has_info_tools = any(
                     isinstance(s, dict) and normalize_step(s).get("action") in INFO_GATHER_ACTIONS
@@ -1453,7 +1844,7 @@ class AIBrain:
                         self.cb["done"](sid)
                     else:
                         self.cb["state"]("idle")
-                        self.cb["subtitle"]("উত্তর পাওয়া যায়নি, আবার বলো অন্তরা।")
+                        self.cb["subtitle"]("উত্তর পাওয়া যায়নি, আবার বলো।")
                     return
 
                 if need_round2:
@@ -1461,7 +1852,7 @@ class AIBrain:
                         self.cb["subtitle"](reply)
                     observations, failures, _ = self._run_steps_verified(steps, sid, abort_ev, user_text=user_text)
                     if failures and not observations:
-                        err_msg = clean_for_tts(failures[0])
+                        err_msg = _cool_error_reply(failures[0])
                         self._append_assistant_json(err_msg, steps)
                         self.cb["speak"](sid, err_msg)
                         self.cb["done"](sid)
@@ -1478,11 +1869,11 @@ class AIBrain:
                         return
 
                     if failures:
-                        final_msg = clean_for_tts(failures[0])
+                        final_msg = _cool_error_reply(failures[0])
                     elif direct_speech:
                         final_msg = direct_speech
                     else:
-                        final_msg = reply or "কাজটি হয়ে গেছে।"
+                        final_msg = reply or "কাজটি হয়ে গেছে।"
 
                     self._append_assistant_json(final_msg, steps)
                     ltm.log_message("assistant", final_msg)
@@ -1493,5 +1884,12 @@ class AIBrain:
         except Exception as e:
             if self.cb["is_current"](sid, abort_ev):
                 print(f"[JARVIS PLAN ERROR] {e}")
-                self.cb["state"]("idle")
-                self.cb["subtitle"](f"API এরর: {str(e)[:100]}")
+                ek, ebn = credit_tracker.classify_api_error(e) if credit_tracker is not None else ("other", "")
+                if ek in ("no_credit", "offline", "auth", "budget", "rate_limit") and ebn:
+                    bmap = {"offline": "OFFLINE 📡", "no_credit": "CREDIT 💳", "budget": "BUDGET 💳", "rate_limit": "BUSY ⏳", "auth": "KEY 🔑"}
+                    self.cb["badge"](bmap.get(ek, "INFO"))
+                    self.cb["speak"](sid, ebn)
+                    self.cb["done"](sid)
+                else:
+                    self.cb["state"]("idle")
+                    self.cb["subtitle"](_cool_error_reply(str(e)))

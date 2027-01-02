@@ -137,7 +137,64 @@ def normalize_audio(audio: np.ndarray) -> np.ndarray:
     return audio.astype(np.float32)
 
 
+
+import unicodedata as _ud
+
+
+def _is_bengali_gibberish(text: str) -> bool:
+    """Catches fake Bengali noise made by Whisper during silence or fan hum."""
+    t = _ud.normalize("NFC", (text or "").strip())
+    if not t:
+        return False
+    cleaned = re.sub(r"(?i)\b(?:hey\s+)?jarvis\b", " ", t)
+    cleaned = re.sub(r"(?:হেই\s+)?জার্ভিস|জারভিস", " ", cleaned)
+    cleaned = re.sub(r"[\s,।.!?'\x22]+", " ", cleaned).strip()
+    if not cleaned:
+        return False
+
+    # 1. Impossible Bengali vowel combos
+    if re.search(r"[\u09BE-\u09CC\u09D7]{2,}", cleaned):
+        return True
+    if re.search(r"[\u0985-\u0994][\u09BE-\u09CC]", cleaned):
+        return True
+    if re.search(r"[\u0982\u0983][\u09BE-\u09CC]", cleaned):
+        return True
+
+    # 2. Weird letter combos from background noise
+    if re.search(r"ক্ভ|র্য়|ল্য়|ংার্|্যার্|ক্না", cleaned):
+        return True
+
+    # 3. Too many Bengali joiner marks (্) in one phrase
+    bn_chars = re.findall(r"[\u0980-\u09FF]", cleaned)
+    if len(bn_chars) >= 8:
+        if (cleaned.count("\u09CD") / len(bn_chars)) >= 0.18:
+            return True
+
+    # 4. Repeated broken words (e.g. ক্ভিস ক্ভিস)
+    words = cleaned.split()
+    for i in range(len(words) - 1):
+        if len(words[i]) >= 4 and words[i] == words[i + 1] and "\u09CD" in words[i]:
+            return True
+
+    return False
+
+
+def _is_false_wake_noise(local_vars: dict) -> bool:
+    for k, v in (local_vars or {}).items():
+        if k == "self" or not isinstance(v, str) or not v.strip():
+            continue
+        inner = v.strip()
+        m = re.match(r"^whisper\(['\x22](.*)['\x22]\)$", inner)
+        if m:
+            inner = m.group(1)
+        if _is_bengali_gibberish(inner):
+            return True
+    return False
+
+
 def _is_hallucination(text: str, duration_sec: float) -> bool:
+    if _is_bengali_gibberish(text):
+        return True
     t = re.sub(r"\s+", " ", (text or "").strip()).lower()
     if not t:
         return True
@@ -293,6 +350,9 @@ class VoiceEngine:
         self.yield_mic_event.clear()
 
     def _fire_wake(self, inline_cmd: str = "", source: str = "wake"):
+        if _is_false_wake_noise(locals()):
+            print('[JARVIS WAKE BLOCKED] Ignored background noise hallucination.')
+            return
         now = time.time()
         if self.shutdown_flag or not self.wake_enabled or self.is_busy_cb():
             return
@@ -318,8 +378,34 @@ class VoiceEngine:
         except queue.Full:
             pass
 
+    def _fallback_whisper_to_cpu(self, reason: str = ""):
+        if getattr(self, "_cpu_fallback_done", False):
+            return
+        self._cpu_fallback_done = True
+        print(f"[JARVIS STT] GPU memory tight ({reason[:70]}). Switching Whisper safely to CPU...")
+        try:
+            with self.whisper_lock:
+                self.whisper_model = None
+            import gc
+            gc.collect()
+            try:
+                import torch
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
+            from faster_whisper import WhisperModel
+            model = WhisperModel("small", device="cpu", compute_type="int8")
+            with self.whisper_lock:
+                self.whisper_model = model
+                self.whisper_device = "cpu:int8"
+            print("[JARVIS STT] Whisper switched to CPU (small, int8). Zero GPU crash!")
+        except Exception as e:
+            self.wake_whisper_enabled = False
+            print(f"[JARVIS STT] Wake-Whisper paused safely (OpenWakeWord + Google STT still ON): {e}")
+
     def _wake_whisper_worker(self):
-        """ব্যাকগ্রাউন্ডে ছোট ভয়েস ক্লিপে 'জার্ভিস / Jarvis' আছে কি না চেক করে (লোকাল Whisper)।"""
+        """ব্যাকগ্রাউন্ডে আসল কণ্ঠে 'জার্ভিস / Jarvis' আছে কি না চেক করে (নীরবতা ও GPU সেফটিসহ)।"""
         while not self.shutdown_flag:
             try:
                 audio_16k = self._wake_check_queue.get(timeout=0.35)
@@ -333,27 +419,41 @@ class VoiceEngine:
                 or self.yield_mic_event.is_set()
                 or self.is_busy_cb()
                 or self.whisper_model is None
-                or (time.time() - self._last_wake_time) < 2.0
+                or (time.time() - self._last_wake_time) < 2.5
             ):
                 continue
 
             try:
-                norm_a = normalize_audio(audio_16k)
-                dur = len(norm_a) / 16000.0
-                if dur < 0.30 or dur > 5.0:
+                # ১. নীরবতা বা ফ্যানের হালকা শব্দকে বড় করার আগেই আটকে দেওয়া
+                raw_rms = float(np.sqrt(np.mean(audio_16k ** 2)))
+                if raw_rms < max(0.015, self.base_threshold * 1.45):
                     continue
 
+                norm_a = normalize_audio(audio_16k)
+                dur = len(norm_a) / 16000.0
+                if dur < 0.35 or dur > 5.0:
+                    continue
+
+                # ২. VAD চালু রাখা + initial_prompt বাদ দেওয়া যাতে Whisper নীরবতায় "Jarvis," কল্পনা না করে
                 with self.whisper_lock:
+                    if self.whisper_model is None:
+                        continue
                     segments, _ = self.whisper_model.transcribe(
                         norm_a,
                         beam_size=1,
                         best_of=1,
-                        vad_filter=False,
+                        vad_filter=True,
+                        vad_parameters={"min_silence_duration_ms": 280, "threshold": 0.62},
                         condition_on_previous_text=False,
-                        no_speech_threshold=0.65,
-                        initial_prompt=WAKE_INITIAL_PROMPT,
+                        no_speech_threshold=0.55,
                     )
-                    txt = " ".join(s.text.strip() for s in segments if s.text and s.text.strip()).strip()
+                    seg_list = [
+                        s for s in segments
+                        if s.text and s.text.strip()
+                        and getattr(s, "no_speech_prob", 0.0) < 0.50
+                        and getattr(s, "avg_logprob", 0.0) > -0.95
+                    ]
+                    txt = " ".join(s.text.strip() for s in seg_list).strip()
 
                 if not txt or _is_hallucination(txt, dur):
                     continue
@@ -362,7 +462,14 @@ class VoiceEngine:
                 if matched:
                     self._fire_wake(inline_cmd=inline_cmd, source=f"whisper('{txt}')")
             except Exception as e:
-                print(f"[WAKE WHISPER ERR] {str(e)[:110]}")
+                err_s = str(e)
+                print(f"[WAKE WHISPER ERR] {err_s[:110]}")
+                low_e = err_s.lower()
+                if any(k in low_e for k in ("cuda", "out of memory", "invalid device", "cublas", "cudnn")):
+                    self._fallback_whisper_to_cpu(err_s)
+                    time.sleep(0.5)
+                else:
+                    time.sleep(0.25)
 
     def _wake_monitor_loop(self):
         frame_len = 1280  # openWakeWord-এর জন্য 16kHz-এ 80ms ফ্রেম
@@ -494,6 +601,7 @@ class VoiceEngine:
         abort_ev: threading.Event,
         follow_up: bool = False,
         sfx_tail_delay: float = 0.22,
+        long_mode: bool = False,
     ) -> tuple[np.ndarray | None, int, bool]:
         self.request_mic_yield()
         native_sr = self.get_native_samplerate()
@@ -513,8 +621,8 @@ class VoiceEngine:
                 if not is_current_cb():
                     return None, native_sr, False
 
-                block_size = max(256, int(round(native_sr * 0.03)))  # ~30ms ফ্রেম
-                pre_roll_maxlen = max(8, int(round(0.45 / 0.03)))    # ০.৪৫ সেকেন্ড প্রি-রোল
+                block_size = max(256, int(round(native_sr * 0.03)))
+                pre_roll_maxlen = max(8, int(round(0.45 / 0.03)))
                 pre_roll: collections.deque[np.ndarray] = collections.deque(maxlen=pre_roll_maxlen)
 
                 noise_samples: list[float] = []
@@ -524,8 +632,8 @@ class VoiceEngine:
                 stream_open_time = time.time()
                 last_emit = 0.0
 
-                no_speech_timeout = self.followup_timeout if follow_up else 11.0
-                max_duration = 18.0 if follow_up else 24.0
+                no_speech_timeout = self.followup_timeout if follow_up else 12.0
+                max_duration = 180.0 if long_mode else (45.0 if follow_up else 150.0)
 
                 def callback(indata, frames, time_info, status):
                     nonlocal heard_speech, silence_start, last_emit, dynamic_thresh
@@ -563,10 +671,27 @@ class VoiceEngine:
                         speech_chunks.append(mono)
                         if silence_start is None:
                             silence_start = now
-                        if follow_up:
-                            silence_limit = 1.45
+
+                        # কথা যত লম্বা হবে, ভাবার জন্য বিরতিও তত বেশি মেনে নেবে
+                        if long_mode:
+                            silence_limit = 7.5
+                        elif follow_up:
+                            if active_speech_sec < 3.0:
+                                silence_limit = 1.85
+                            elif active_speech_sec < 10.0:
+                                silence_limit = 3.2
+                            else:
+                                silence_limit = 4.6
                         else:
-                            silence_limit = 1.75 if active_speech_sec < 1.4 else 1.50
+                            if active_speech_sec < 2.6:
+                                silence_limit = 2.0
+                            elif active_speech_sec < 9.0:
+                                silence_limit = 3.6
+                            elif active_speech_sec < 22.0:
+                                silence_limit = 4.8
+                            else:
+                                silence_limit = 6.0
+
                         if (now - silence_start) > silence_limit:
                             finish_ev.set()
                     else:

@@ -38,38 +38,44 @@ CLIENT_CODE_CUES = (
 )
 
 PLAN_SYSTEM_PROMPT = """You are a world-class creative director and full-stack software architect.
-Plan a bespoke, extraordinary, studio-grade multi-page website or web app for ANY domain.
+Plan a bespoke, lively, studio-grade multi-page website or web app for ANY domain.
 Return ONLY a single valid JSON object. No markdown fences, no text outside JSON.
 
 CORE RULES (FOR ALL WEBSITE TYPES):
 1. OWNER IDENTITY vs BUSINESS BRAND:
    - You will receive an `Owner Profile` from JARVIS memory.
    - For PERSONAL sites (portfolio, personal blog, resume, personal archive, or "my / আমার"), ALWAYS use the real user's name and real saved facts from `Owner Profile` — NEVER invent a stranger's name!
-   - For a BUSINESS / store / cafe / clinic / SaaS / event without a given name, invent a grounded realistic brand name (NEVER Nexus, Aura, Lumina, Aether, Nova).
-2. PLUG-AND-PLAY REAL FEATURES (`features` & `map_config`):
-   - If the user mentions a map, district, city highlight, location finder, or geography (e.g. Bangladesh map with Sirajganj), add `"map"` to `features` and fill `map_config` with accurate latitude/longitude coordinates!
-   - If the user mentions photo folders, file-like album cards, gallery archive, or personal photo collections, add `"folder_gallery"` to `features`.
-   - Note: Every website automatically gets a PIN-locked `/admin` panel for uploading personal photos, editing folders, and managing map pins.
-3. ANTI-AI EDITORIAL ART DIRECTION:
-   - NEVER design boring identical rounded card grids everywhere. Plan a real editorial flow: oversized display headline, full-width split hero or visual band, thin hairline-divided rows, sticky or asymmetric sections, and generous breathing room.
-   - Pick a refined 60-30-10 color palette (warm light paper/stone or clean tailored tone; NO default purple/indigo/pink gradients or neon glow).
+   - For a BUSINESS / store / cafe / clinic / quiz / course / SaaS without a given name, invent a grounded realistic brand name (NEVER Nexus, Aura, Lumina, Aether, Nova).
+2. FRESH, DIVERSE COLOR SENSE (DO NOT REPEAT THE SAME BEIGE/ORANGE EVERY TIME!):
+   - Pick a DISTINCT, refined light-mode 60-30-10 color palette tailored to the exact industry from directions like these:
+     * Education / Tech / Workshop -> Crisp Alabaster `#F8FAFC`, Surface `#FFFFFF`, Alt `#EDF2F7`, Ink `#0F172A`, Accent Deep Cobalt `#1D4ED8`
+     * Nature / Organic / Wellness / Quiz -> Soft Mint-White `#F9FCF9`, Surface `#FFFFFF`, Alt `#EAF3EC`, Ink `#14261C`, Accent Forest Emerald `#166534`
+     * Clinic / Medical / Travel -> Coastal Mist `#F5FAFB`, Surface `#FFFFFF`, Alt `#E5F1F3`, Ink `#0F292E`, Accent Ocean Teal `#0F766E`
+     * Fashion / Art / Photography / Magazine -> Gallery Paper `#FAFAFA`, Surface `#FFFFFF`, Alt `#F0F0F0`, Ink `#111111`, Accent Crimson `#B91C1C`
+     * Beauty / Florist / Boutique -> Soft Linen `#FDF8FA`, Surface `#FFFFFF`, Alt `#F5EBF0`, Ink `#26131D`, Accent Deep Plum `#831843`
+     * Cafe / Bakery / Restaurant -> Warm Oat `#FAF6F0`, Surface `#FFFFFF`, Alt `#F1E8DC`, Ink `#231A14`, Accent Terracotta `#B45309`
+     * Finance / Architecture / Studio -> Stone Light `#F9F8F4`, Surface `#FFFFFF`, Alt `#ECEAE0`, Ink `#181A1F`, Accent Warm Ochre `#A16207`
+   - NEVER use purple/blue neon tech gradients or dark cyberpunk glow unless explicitly requested.
+3. PLUG-AND-PLAY REAL FEATURES (`features` & `map_config`):
+   - If the user mentions a map, district, city highlight, travel routes, or geography, add `"map"` to `features` and fill `map_config` with accurate coordinates.
+   - If the user mentions photo folders, file-like album cards, or personal photo collections, add `"folder_gallery"` to `features`.
+   - Every site automatically includes a PIN-locked `/admin` panel and GSAP smooth transitions.
+4. NATURAL HUMAN COPY — ZERO AI SELF-TALK:
+   - Bengali request -> `language="bn"`, fonts `Hind_Siliguri`, currency `"৳"`. Use SIMPLE, warm, everyday Bengali that a teenager or adult naturally speaks (NEVER stiff bookish words or robotic translations!).
+   - English request -> `language="en"`, clean Google Font pairing, currency `"$"`.
    - Allowed Google Fonts ONLY: Hind_Siliguri (required for Bengali), Fraunces, Playfair_Display, Plus_Jakarta_Sans, DM_Sans, Inter, Manrope, Space_Grotesk, Syne, Lora, Outfit, Sora.
-4. PAGE COUNT & STRICT LANGUAGE PURITY:
-   - Brand sites, stores, hospitality, portfolios, clinics, blogs: 3 to 4 clean pages (`/` plus 2-3 routes) unless the user specifically asks for a single-page layout.
-   - Utility apps (weather, task, expense tracker): 1 to 2 focused pages.
-   - Bengali request -> `language="bn"`, fonts `Hind_Siliguri`, currency `"৳"`, 100% natural warm everyday Bengali everywhere (never robotic translations, never English mixed in).
-   - English request -> `language="en"`, strong font pairing, currency `"$"`.
-5. PHOTOS DISCIPLINE:
-   - `needs_photos=false` for utility/weather/task/budget apps.
-   - `needs_photos=true` for portfolios, cafes, stores, clinics, blogs, travel, events — include 6 to 8 specific studio-grade English `image_slots`.
+5. PAGE COUNT & PHOTOS DISCIPLINE:
+   - Brand sites, stores, hospitality, portfolios, clinics, quizzes, courses: 3 to 4 clean pages (`/` plus 2-3 routes) unless single-page is requested.
+   - Utility apps (weather, task, budget): 1 to 2 focused pages, `needs_photos=false`.
+   - Visual sites: `needs_photos=true` with 6 to 8 VERY SPECIFIC English `image_slots` queries directly matching the domain (e.g. for a quiz site use `"students studying laptop modern library"` — NEVER street crowds!).
 
 Return EXACTLY this JSON structure:
 {
   "slug": "short-kebab-case-name",
   "brand_name": "Real User Name (personal) OR Realistic Brand Name",
-  "tagline": "Short crisp natural tagline",
+  "tagline": "Short natural human tagline",
   "language": "bn or en",
-  "project_kind": "e.g. portfolio, bakery, ecommerce, weather_app, task_app, clinic, saas, blog",
+  "project_kind": "e.g. quiz_portal, clinic, bakery, ecommerce, budget_app, portfolio, course",
   "needs_photos": true,
   "features": [],
   "map_config": {
@@ -80,27 +86,27 @@ Return EXACTLY this JSON structure:
     "pins": []
   },
   "uses_live_public_api": "none or description",
-  "layout_direction": "2-3 sentences describing the bespoke studio layout rhythm, editorial typography scale, and visual depth",
+  "layout_direction": "2-3 sentences describing the bespoke layout rhythm, hover feel, and visual focus",
   "palette": {
-    "bg": "#FAF7F2",
+    "bg": "#F8FAFC",
     "surface": "#FFFFFF",
-    "surface_alt": "#F2ECE3",
-    "ink": "#1C1917",
-    "muted": "#57534E",
-    "accent": "#9A3412",
+    "surface_alt": "#EDF2F7",
+    "ink": "#0F172A",
+    "muted": "#475569",
+    "accent": "#1D4ED8",
     "accent_ink": "#FFFFFF",
-    "border": "#E5DDD3"
+    "border": "#DCE4EE"
   },
   "fonts": {
-    "display": "Fraunces",
-    "body": "Plus_Jakarta_Sans"
+    "display": "Plus_Jakarta_Sans",
+    "body": "Inter"
   },
   "pages": [
     {
       "route": "/",
       "file": "app/page.js",
       "nav_label": "Home",
-      "purpose": "Exact 3-4 rich editorial sections and interactions on this page"
+      "purpose": "Exact 3-4 rich sections and real interactive features on this page"
     }
   ],
   "database_tables": [
@@ -118,7 +124,7 @@ Return EXACTLY this JSON structure:
     "DELETE /api/.../:id"
   ],
   "image_slots": [
-    {"key": "hero", "query": "clean editorial studio english photo search query", "width": 1400, "height": 1000}
+    {"key": "hero", "query": "specific clean domain-matched english photo query", "width": 1400, "height": 1000}
   ]
 }"""
 
@@ -145,9 +151,12 @@ STRICT TECHNICAL RULES:
      const sqlite = require("node:sqlite");
      const SqliteDB = sqlite.Database || sqlite.DatabaseSync;
      const db = new SqliteDB(path.join(__dirname, "database.sqlite"));
+   - CRITICAL Node 22 `node:sqlite` RULES (NEVER BREAK THESE):
+     * NEVER call `db.pragma(...)` — it DOES NOT EXIST! Always use `db.exec("PRAGMA foreign_keys = ON;");`.
+     * NEVER call `db.transaction(...)` — it DOES NOT EXIST! Run statements directly with `stmt.run(...)`.
+     * Pass separate arguments to `stmt.run(val1, val2)` — NEVER pass an array like `stmt.run([val1, val2])`.
    - Create every table from the blueprint using `CREATE TABLE IF NOT EXISTS`.
-   - Auto-seed 5 to 6 RICH, realistic, UNIQUE rows in every main table.
-   - Match the exact language of the blueprint (`bn` -> natural Bengali; `en` -> natural English).
+   - Auto-seed 5 to 6 RICH, realistic, UNIQUE rows in every main table in simple, natural language matching `blueprint.language`.
    - Export `{ db }`.
 4. In `backend/server.js`:
    - Require `express`, `cors`, and `{ db } = require("./db")`.
@@ -181,17 +190,19 @@ STRICT RULES:
 2. Import `Link` from `"next/link"` and `usePathname` from `"next/navigation"`.
 3. Animations ONLY from `"motion/react"`. Safe icons ONLY from `"lucide-react"`:
    __SAFE_ICONS__
-4. LANGUAGE & TYPOGRAPHY:
-   - Use ONE consistent language matching `blueprint.language`.
-   - If `language === "bn"`: NEVER use `tracking-wide`, `tracking-wider`, or `tracking-widest`. NEVER write meta-labels like "BN LANGUAGE".
-5. DESIGN POLISH & ADMIN LINK:
-   - Use our CSS variables (`bg-[var(--color-bg)]`, `bg-[var(--color-surface)]`, `bg-[var(--color-surface-alt)]`, `text-[var(--color-ink)]`, `text-[var(--color-muted)]`, `bg-[var(--color-accent)]`, `text-[var(--color-accent)]`, `text-[var(--color-accent-ink)]`, `border-[var(--color-border)]`, `font-display`).
-   - `Navbar.jsx`: single crisp sticky translucent bar (`backdrop-blur-md`), brand lockup, ALL blueprint pages with animated active indicator (`layoutId="activeNavLink"`), and smooth mobile menu.
-   - `Footer.jsx`: refined editorial multi-column footer in the SAME language as the site, INCLUDING a subtle clean link `<Link href="/admin">...</Link>` (e.g. "অ্যাডমিন / ছবি বদলান" for Bengali or "Site Admin" for English) so the owner can easily upload their own photos anytime.
-   - Neither component takes required props (`export default function Navbar()` / `export default function Footer()`). Keep each 70-130 lines."""
+4. ZERO FAKE LINKS & ZERO AI SELF-TALK (CRITICAL):
+   - In `Navbar.jsx` and `Footer.jsx`, ONLY link to routes that ACTUALLY exist in `blueprint.pages` plus `/admin`! NEVER invent dead links like `#team`, `#faq`, `#about`, or `/privacy` that do not exist!
+   - NEVER print font names (e.g. Hind_Siliguri, Playfair), NEVER print the current URL path (`/`), NEVER mention "design system" or "BN LANGUAGE" in the footer!
+   - For Bengali (`language === "bn"`): use simple, everyday Bengali, NEVER use `tracking-wide`, `tracking-wider`, `tracking-widest`, or `uppercase`, and NEVER put spaces between Bengali letters.
+5. LIVELY DESIGN POLISH & ADMIN LINK:
+   - Use CSS variables (`bg-[var(--color-bg)]`, `bg-[var(--color-surface)]`, `bg-[var(--color-surface-alt)]`, `text-[var(--color-ink)]`, `text-[var(--color-muted)]`, `bg-[var(--color-accent)]`, `text-[var(--color-accent)]`, `text-[var(--color-accent-ink)]`, `border-[var(--color-border)]`, `font-display`).
+   - Use `.studio-link` on nav/footer links and `.studio-btn` on CTA buttons for crisp hover feedback.
+   - `Navbar.jsx`: single crisp sticky translucent bar (`backdrop-blur-md`), brand lockup, ALL `blueprint.pages` with animated active pill (`layoutId="activeNavLink"`), and smooth mobile menu.
+   - `Footer.jsx`: clean editorial footer in the SAME language as the site, listing ONLY the real `blueprint.pages` plus a subtle `<Link href="/admin">...</Link>` ("অ্যাডমিন / ছবি বদলান" for Bengali or "Site Admin" for English) and clean copyright line.
+   - Neither component takes required props. Keep each 70-125 lines."""
 
 PAGE_FILEBLOCK_PROMPT = """You are an Awwwards-winning creative director and senior Next.js 16 frontend engineer.
-Write ONE extraordinary, studio-grade, deeply interactive Next.js App Router page file in pure JavaScript (NO TypeScript) for ANY domain.
+Write ONE extraordinary, lively, studio-grade, deeply interactive Next.js App Router page file in pure JavaScript (NO TypeScript) for ANY domain.
 
 OUTPUT FORMAT (CRITICAL):
 Output ONLY the requested file block with NO text outside markers:
@@ -201,32 +212,40 @@ Output ONLY the requested file block with NO text outside markers:
 // complete React page code
 ===END_FILE===
 
-STUDIO-GRADE ANTI-AI ART DIRECTION (MANDATORY):
-1. BREAK OUT OF GENERIC CARD SPAM:
-   - Use AT MOST ONE card grid per page. Mix distinct editorial layouts across sections:
-     (a) Dramatic Split or Full-Bleed Editorial Hero with oversized display type (`text-4xl sm:text-6xl lg:text-7xl font-display`), generous open whitespace, and crisp micro-labels.
-     (b) Thin hairline-divided editorial index rows (`divide-y divide-[var(--color-border)]`) OR asymmetric Bento layout (`md:grid-cols-12` pairing `md:col-span-7` + `md:col-span-5`) — NEVER put every single section inside identical rounded boxes!
-     (c) Calm, purposeful `motion/react` scroll reveals (`initial={{ opacity: 0, y: 18 }} whileInView={{ opacity: 1, y: 0 }} viewport={{ once: true }}`) and smooth image hover zoom.
+LIVELY STUDIO ART DIRECTION & HONEST HUMAN COPY (MANDATORY):
+1. ZERO AI SELF-TALK — SPEAK LIKE A REAL HUMAN BRAND:
+   - NEVER write meta-copy talking about "typography", "hero banner", "scrolling cards", "design tone", "UI", or font names! Talk ONLY about the real subject (quizzes, food, clinic care, projects, budget, etc.).
+   - Match `blueprint.language` 100% everywhere. For Bengali (`bn`): write SIMPLE, natural everyday Bengali (avoid stiff or weird words like "ইঙ্গিতিকা", "অনুজ্ঞা", "ক্যাপশন সিরিজ"), use `leading-[1.35]` on headings, NEVER use `tracking-wide/wider/widest` or `uppercase`, and NEVER add spaces between Bengali letters.
+   - NEVER repeat the same eyebrow label or placeholder sentence across multiple cards.
+   - COMPUTE summary stats (e.g. top score, total count, average) directly from your state/SEED_DATA array so numbers and names ALWAYS match 100%!
+2. LIVELY GSAP + HOVER INTERACTIVITY (ALREADY WIRED IN LAYOUT):
+   - The layout runs our GSAP `MotionStudio` engine automatically on every `<section>`, `[data-reveal]` block, and `[data-magnetic]` button!
+   - Put `data-reveal` on key feature rows/blocks and `data-magnetic` on primary CTA buttons so they glide on scroll and react smoothly to mouse movement.
+   - Add our CSS classes `.studio-card` (lively lift + accent border glow on hover), `.studio-link` (animated sliding underline), and `.studio-btn` (tactile hover lift & press) across interactive elements, plus `group-hover:scale-105 transition duration-500` on images!
+3. BREAK OUT OF GENERIC CARD SPAM:
+   - Use AT MOST ONE card grid per page. Mix distinct editorial layouts:
+     (a) Dramatic Split or Full-Bleed Editorial Hero (`text-4xl sm:text-6xl lg:text-7xl font-display`), generous open whitespace, and crisp action buttons.
+     (b) Thin hairline-divided index rows (`divide-y divide-[var(--color-border)]`) OR asymmetric Bento layout (`md:grid-cols-12` pairing `md:col-span-7` + `md:col-span-5`).
    - NO default purple/indigo/pink gradients, NO neon glow.
-2. LIVE OWNER-EDITABLE PHOTOS (`<SiteImage />`):
-   - If `blueprint.needs_photos` is true, import `SiteImage from "@/components/SiteImage"` and ALWAYS render key photos with `<SiteImage slot="hero" alt="..." className="h-full w-full object-cover ..." />` (using the slot keys provided: `hero`, `feature`, `item_1`, etc.) so any photo the owner uploads in `/admin` appears live immediately!
-   - NEVER draw empty colored boxes or letter monograms in place of photos.
-   - If `blueprint.needs_photos` is false (apps/dashboards/weather), DO NOT render `<img>` or `<SiteImage />` — build rich interactive tools, live stats, and crisp controls.
-3. PLUG-AND-PLAY REAL WIDGETS (USE WHEN ENABLED IN BLUEPRINT):
-   - If `"map"` is in `blueprint.features` (or `map_config.enabled` is true) and this is the Home page (`app/page.js`), MUST import `InteractiveMap from "@/components/InteractiveMap"` and render a prominent wide `<InteractiveMap title="..." subtitle="..." />` section!
-   - If `"folder_gallery"` is in `blueprint.features` and this is the Home or Gallery/Work page, MUST import `FolderGallery from "@/components/FolderGallery"` and render `<FolderGallery title="..." subtitle="..." />` so the owner's uploaded photo folders display beautifully!
-4. ZERO EMPTY SECTIONS & ZERO DUPLICATE HEADERS:
+4. LIVE OWNER-EDITABLE PHOTOS (`<SiteImage />`) & WIDGETS:
+   - If `blueprint.needs_photos` is true, import `SiteImage from "@/components/SiteImage"` and render key photos with `<SiteImage slot="hero" alt="..." className="h-full w-full object-cover group-hover:scale-105 transition duration-500" />`. NEVER draw empty boxes or big letter monograms.
+   - If `blueprint.needs_photos` is false (apps/dashboards/weather/budget), DO NOT render `<img>` or `<SiteImage />` — build crisp interactive controls, live charts/bars, and instant feedback.
+   - If `"map"` is in `blueprint.features` and this is `/`, import and render `<InteractiveMap title="..." subtitle="..." />`.
+   - If `"folder_gallery"` is in `blueprint.features`, import and render `<FolderGallery title="..." subtitle="..." />`.
+5. ZERO EMPTY SECTIONS & ZERO DUPLICATE HEADERS:
    - Import `{ SEED_DATA } from "@/lib/seedData"` and initialize every list state directly from its exact table key in `SEED_DATA`, then also refresh from `${API_BASE}/api/...` inside `useEffect`.
-   - NEVER render a second `<header>`, `<nav>`, sticky sub-bar, or random floating chat/back-to-top buttons (RootLayout already renders Navbar & Footer).
-   - Star ratings MUST be filled (`className="h-4 w-4 fill-current text-[var(--color-accent)]"`). Every item MUST have its own unique realistic text.
-5. STRICT LANGUAGE & TECHNICAL RULES:
-   - Match `blueprint.language` 100% everywhere. For Bengali (`bn`): natural warm everyday Bengali, `leading-[1.35]` on headings, NEVER `tracking-wide/wider/widest`.
+   - NEVER render a second `<header>`, `<nav>`, sticky sub-bar, or random floating back-to-top/chat buttons (RootLayout already renders Navbar & Footer).
+   - Star ratings MUST be filled (`className="h-4 w-4 fill-current text-[var(--color-accent)]"`).
+6. STRICT TECHNICAL RULES:
+   - CLEAN FETCH ABORT HANDLING: Whenever using `AbortController` inside `useEffect`, ALWAYS start the `catch (err)` block with `if (err?.name === 'AbortError') return;` — NEVER call `console.error` on `AbortError`!
+   - NULL-SAFE PRERENDERING: Always guard array/object reads with `(list || []).filter(Boolean)` and optional chaining (`item?.year`, `item?.title || ""`) so `next build` static prerendering NEVER throws `Cannot read properties of undefined`.
    - Line 1 MUST be `"use client";`. Pure JavaScript ONLY.
    - `const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:5000";`
-   - Animations ONLY from `"motion/react"`. Internal links via `Link` from `"next/link"`.
+   - Animations ONLY from `"motion/react"` (for tabs/modals/state transitions; GSAP scroll & magnetic hover are already handled by `MotionStudio`).
+   - Internal links ONLY via `Link` from `"next/link"` pointing strictly to existing routes in `blueprint.pages` or `/admin`.
    - Safe icons ONLY from `"lucide-react"`:
      __SAFE_ICONS__
-   - Keep code crisp, extraordinary, and COMPLETE (155-245 lines), ending cleanly with `}`."""
+   - Keep code crisp, lively, and COMPLETE (155-245 lines), ending cleanly with `}`."""
 
 DEBUG_FIX_PROMPT = """You are a senior full-stack debugger fixing a build or syntax error in a Next.js 16 (JavaScript) + Express 5 project.
 
@@ -238,7 +257,7 @@ Return ONLY the fixed file(s) using exact file markers. No text outside markers:
 ===END_FILE===
 
 RULES:
-- Fix the exact error cleanly while KEEPING all visual richness, `<SiteImage />`, `<InteractiveMap />`, `<FolderGallery />`, `@/lib/seedData`, and API calls intact.
+- Fix the exact error cleanly while KEEPING all visual richness, `<SiteImage />`, `<InteractiveMap />`, `<FolderGallery />`, `data-reveal`, `data-magnetic`, `@/lib/seedData`, and API calls intact.
 - Pure JavaScript ONLY (no TypeScript), `"use client";` on line 1 for interactive React files, `"motion/react"` for animations, and only real icons from `lucide-react`."""
 
 LIVE_EDIT_PROMPT = """You are an expert Next.js 16 (JavaScript) + Express 5 developer making a surgical LIVE EDIT to an existing running website.

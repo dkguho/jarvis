@@ -341,6 +341,127 @@ function registerAdminRoutes(app, db) {{
     db.prepare("DELETE FROM site_map_pins WHERE id = ?").run(Number(req.params.id));
     return res.json({{ ok: true }});
   }});
+
+  // ---- ডায়নামিক ডেটা এডিটর (রেস্টুরেন্ট মেনু, নিউজ, মুভি, প্রজেক্ট ইত্যাদি যেকোনো টেবিল) ----
+  const INTERNAL_TABLES = new Set([
+    "sqlite_sequence",
+    "site_media",
+    "site_settings",
+    "site_folders",
+    "site_folder_photos",
+    "site_map_pins",
+  ]);
+
+  function safeIdent(name) {{
+    const s = String(name || "").trim();
+    return /^[a-zA-Z_][a-zA-Z0-9_]{{0,60}}$/.test(s) ? s : null;
+  }}
+
+  function getUserTableMeta(tableName) {{
+    const safe = safeIdent(tableName);
+    if (!safe || INTERNAL_TABLES.has(safe)) return null;
+    const found = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(safe);
+    if (!found) return null;
+    const cols = db.prepare(`PRAGMA table_info("${{safe}}")`).all().map((c) => ({{
+      name: c.name,
+      type: String(c.type || "TEXT").toUpperCase(),
+      pk: Number(c.pk || 0),
+      notnull: Number(c.notnull || 0),
+    }}));
+    const pkCol = (cols.find((c) => c.pk === 1) || {{ name: "id" }}).name;
+    return {{ name: safe, columns: cols, pkCol }};
+  }}
+
+  app.get("/api/admin/tables", requirePin, (req, res) => {{
+    try {{
+      const rows = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").all();
+      const tables = [];
+      for (const r of rows) {{
+        const meta = getUserTableMeta(r.name);
+        if (!meta) continue;
+        const items = db.prepare(`SELECT * FROM "${{meta.name}}" ORDER BY rowid DESC LIMIT 200`).all();
+        tables.push({{
+          name: meta.name,
+          pkCol: meta.pkCol,
+          columns: meta.columns,
+          count: items.length,
+          rows: items,
+        }});
+      }}
+      return res.json({{ ok: true, tables }});
+    }} catch (err) {{
+      return res.status(500).json({{ ok: false, error: err.message || "টেবিল লোড করা যায়নি।" }});
+    }}
+  }});
+
+  app.post("/api/admin/tables/:table", requirePin, (req, res) => {{
+    try {{
+      const meta = getUserTableMeta(req.params.table);
+      if (!meta) return res.status(404).json({{ ok: false, error: "টেবিলটি পাওয়া যায়নি।" }});
+      const body = req.body && typeof req.body === "object" ? req.body : {{}};
+      const validCols = meta.columns.filter((c) => c.name !== meta.pkCol && Object.prototype.hasOwnProperty.call(body, c.name));
+      if (validCols.length === 0) {{
+        return res.status(400).json({{ ok: false, error: "কমপক্ষে একটি তথ্য দিন।" }});
+      }}
+      const colNames = validCols.map((c) => `"${{c.name}}"`).join(", ");
+      const placeholders = validCols.map(() => "?").join(", ");
+      const values = validCols.map((c) => {{
+        const v = body[c.name];
+        if (v === undefined || v === null) return "";
+        if (c.type.includes("INT") || c.type.includes("REAL") || c.type.includes("NUM")) {{
+          const n = Number(v);
+          return Number.isNaN(n) ? v : n;
+        }}
+        return String(v);
+      }});
+      const info = db.prepare(`INSERT INTO "${{meta.name}}" (${{colNames}}) VALUES (${{placeholders}})`).run(...values);
+      return res.status(201).json({{ ok: true, id: Number(info.lastInsertRowid) }});
+    }} catch (err) {{
+      return res.status(400).json({{ ok: false, error: err.message || "নতুন তথ্য যোগ করা যায়নি।" }});
+    }}
+  }});
+
+  app.put("/api/admin/tables/:table/:id", requirePin, (req, res) => {{
+    try {{
+      const meta = getUserTableMeta(req.params.table);
+      if (!meta) return res.status(404).json({{ ok: false, error: "টেবিলটি পাওয়া যায়নি।" }});
+      const body = req.body && typeof req.body === "object" ? req.body : {{}};
+      const validCols = meta.columns.filter((c) => c.name !== meta.pkCol && Object.prototype.hasOwnProperty.call(body, c.name));
+      if (validCols.length === 0) {{
+        return res.status(400).json({{ ok: false, error: "আপডেট করার মতো কোনো তথ্য নেই।" }});
+      }}
+      const sets = validCols.map((c) => `"${{c.name}}" = ?`).join(", ");
+      const values = validCols.map((c) => {{
+        const v = body[c.name];
+        if (v === undefined || v === null) return "";
+        if (c.type.includes("INT") || c.type.includes("REAL") || c.type.includes("NUM")) {{
+          const n = Number(v);
+          return Number.isNaN(n) ? v : n;
+        }}
+        return String(v);
+      }});
+      const rawId = req.params.id;
+      const pkVal = /^\\d+$/.test(String(rawId)) ? Number(rawId) : String(rawId);
+      const info = db.prepare(`UPDATE "${{meta.name}}" SET ${{sets}} WHERE "${{meta.pkCol}}" = ?`).run(...values, pkVal);
+      return res.json({{ ok: true, changes: Number(info.changes || 0) }});
+    }} catch (err) {{
+      return res.status(400).json({{ ok: false, error: err.message || "আপডেট করা যায়নি।" }});
+    }}
+  }});
+
+  app.delete("/api/admin/tables/:table/:id", requirePin, (req, res) => {{
+    try {{
+      const meta = getUserTableMeta(req.params.table);
+      if (!meta) return res.status(404).json({{ ok: false, error: "টেবিলটি পাওয়া যায়নি।" }});
+      const rawId = req.params.id;
+      const pkVal = /^\\d+$/.test(String(rawId)) ? Number(rawId) : String(rawId);
+      const info = db.prepare(`DELETE FROM "${{meta.name}}" WHERE "${{meta.pkCol}}" = ?`).run(pkVal);
+      return res.json({{ ok: true, changes: Number(info.changes || 0) }});
+    }} catch (err) {{
+      return res.status(400).json({{ ok: false, error: err.message || "ডিলিট করা যায়নি।" }});
+    }}
+  }});
+
 }}
 
 module.exports = {{ registerAdminRoutes }};
@@ -354,7 +475,7 @@ def get_site_image_jsx() -> str:
 import { useEffect, useState } from "react";
 import { SITE_IMAGES } from "@/lib/siteImages";
 
-const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:5000";
+const API_BASE = (typeof window !== "undefined" && window.location.hostname && window.location.hostname !== "localhost" && window.location.hostname !== "127.0.0.1") ? (process.env.NEXT_PUBLIC_API_URL || "http://localhost:5000").replace("localhost", window.location.hostname).replace("127.0.0.1", window.location.hostname) : (process.env.NEXT_PUBLIC_API_URL || "http://localhost:5000");
 
 let _configPromise = null;
 let _configCache = null;
@@ -387,7 +508,7 @@ export async function fetchSiteConfig(force = false) {
   return _configPromise;
 }
 
-export default function SiteImage({
+export function SiteImage({
   slot = "hero",
   fallback = "",
   alt = "",
@@ -426,6 +547,8 @@ export default function SiteImage({
     />
   );
 }
+
+export default SiteImage;
 '''
 
 
@@ -444,21 +567,54 @@ const InteractiveMapClient = dynamic(() => import("./InteractiveMapClient"), {
   ),
 });
 
-export default function InteractiveMap(props) {
+export function InteractiveMap(props) {
   return <InteractiveMapClient {...props} />;
 }
+
+export default InteractiveMap;
 '''
 
 
 def get_interactive_map_client_jsx() -> str:
-    """আসল জুমযোগ্য Leaflet + OpenStreetMap ম্যাপ, হাইলাইট সার্কেল ও অ্যাডমিন পিনসহ।"""
+    """আসল জুমযোগ্য Leaflet + OpenStreetMap ম্যাপ, হোভারযোগ্য ট্রাভেল রুট (রাস্তার মতো লাইন) ও অ্যাডমিন পিনসহ।"""
     return r'''"use client";
 
 import { useEffect, useRef, useState } from "react";
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
-import { MapPin, Compass } from "lucide-react";
+import { MapPin, Compass, ArrowRight } from "lucide-react";
 import { fetchSiteConfig } from "./SiteImage";
+
+function calcDistanceKm(lat1, lng1, lat2, lng2) {
+  const R = 6371;
+  const dLat = ((lat2 - lat1) * Math.PI) / 180;
+  const dLng = ((lng2 - lng1) * Math.PI) / 180;
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos((lat1 * Math.PI) / 180) *
+      Math.cos((lat2 * Math.PI) / 180) *
+      Math.sin(dLng / 2) *
+      Math.sin(dLng / 2);
+  return Math.round(R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a)));
+}
+
+function buildCurvedPath(p1, p2) {
+  const pts = [];
+  const midLat = (p1[0] + p2[0]) / 2;
+  const midLng = (p1[1] + p2[1]) / 2;
+  const dx = p2[1] - p1[1];
+  const dy = p2[0] - p1[0];
+  const ctrlLat = midLat - dx * 0.14;
+  const ctrlLng = midLng + dy * 0.14;
+
+  for (let i = 0; i <= 24; i++) {
+    const t = i / 24;
+    const lat = (1 - t) * (1 - t) * p1[0] + 2 * (1 - t) * t * ctrlLat + t * t * p2[0];
+    const lng = (1 - t) * (1 - t) * p1[1] + 2 * (1 - t) * t * ctrlLng + t * t * p2[1];
+    pts.push([lat, lng]);
+  }
+  return pts;
+}
 
 export default function InteractiveMapClient({
   title = "",
@@ -466,13 +622,15 @@ export default function InteractiveMapClient({
   centerLat = 23.8103,
   centerLng = 90.4125,
   zoom = 7,
-  heightClass = "h-[460px] md:h-[540px]",
+  heightClass = "h-[480px] md:h-[560px]",
   pins: propPins = [],
 }) {
   const containerRef = useRef(null);
   const mapRef = useRef(null);
+  const routesRef = useRef({});
   const [pins, setPins] = useState(propPins);
   const [activePin, setActivePin] = useState(propPins[0] || null);
+  const [hoveredRoute, setHoveredRoute] = useState(null);
   const [mapCenter, setMapCenter] = useState({ lat: centerLat, lng: centerLng, zoom });
 
   useEffect(() => {
@@ -492,15 +650,32 @@ export default function InteractiveMapClient({
     };
   }, []);
 
+  const primaryPin = pins.find((p) => p.is_primary) || pins[0] || null;
+
+  const highlightRouteKey = (targetName) => {
+    Object.entries(routesRef.current).forEach(([name, poly]) => {
+      if (!poly) return;
+      if (!targetName) {
+        poly.setStyle({ color: "#0F766E", weight: 2.5, opacity: 0.45, dashArray: "7 7" });
+      } else if (name === targetName) {
+        poly.setStyle({ color: "#B45309", weight: 5, opacity: 0.98, dashArray: "" });
+        if (poly.bringToFront) poly.bringToFront();
+      } else {
+        poly.setStyle({ color: "#0F766E", weight: 2, opacity: 0.2, dashArray: "7 7" });
+      }
+    });
+  };
+
   useEffect(() => {
     if (!containerRef.current) return;
     if (mapRef.current) {
       mapRef.current.remove();
       mapRef.current = null;
     }
+    routesRef.current = {};
 
-    const startLat = activePin ? Number(activePin.lat) : Number(mapCenter.lat);
-    const startLng = activePin ? Number(activePin.lng) : Number(mapCenter.lng);
+    const startLat = Number(mapCenter.lat || 23.8103);
+    const startLng = Number(mapCenter.lng || 90.4125);
 
     const map = L.map(containerRef.current, {
       center: [startLat, startLng],
@@ -519,7 +694,42 @@ export default function InteractiveMapClient({
     const list = pins && pins.length > 0 ? pins : [
       { id: 1, name: "Featured Place", note: "", lat: startLat, lng: startLng, radius_km: 22, is_primary: 1 },
     ];
+    const hub = list.find((p) => p.is_primary) || list[0];
 
+    // ১. মূল শহর থেকে বাকি সব শহরে হোভারযোগ্য রাস্তার মতো রুট লাইন আঁকা
+    list.forEach((pin) => {
+      if (!hub || pin.name === hub.name) return;
+      const p1 = [Number(hub.lat), Number(hub.lng)];
+      const p2 = [Number(pin.lat), Number(pin.lng)];
+      if (p1.some(Number.isNaN) || p2.some(Number.isNaN)) return;
+
+      const distKm = calcDistanceKm(p1[0], p1[1], p2[0], p2[1]);
+      const curved = buildCurvedPath(p1, p2);
+      const poly = L.polyline(curved, {
+        color: "#0F766E",
+        weight: 2.5,
+        opacity: 0.45,
+        dashArray: "7 7",
+      }).addTo(map);
+
+      poly.bindTooltip(`${hub.name} → ${pin.name} (${distKm} km)`, { sticky: true });
+      poly.on("mouseover", () => {
+        highlightRouteKey(pin.name);
+        setHoveredRoute({ from: hub.name, to: pin.name, km: distKm, note: pin.note || "" });
+      });
+      poly.on("mouseout", () => {
+        highlightRouteKey(null);
+        setHoveredRoute(null);
+      });
+      poly.on("click", () => {
+        setActivePin(pin);
+        map.fitBounds([p1, p2], { padding: [60, 60], maxZoom: 9 });
+      });
+
+      routesRef.current[pin.name] = poly;
+    });
+
+    // ২. প্রতিটি জায়গার পিন ও হাইলাইট সার্কেল
     list.forEach((pin) => {
       const lat = Number(pin.lat);
       const lng = Number(pin.lng);
@@ -533,11 +743,11 @@ export default function InteractiveMapClient({
         color: isMain ? "#B45309" : "#0F766E",
         weight: isMain ? 2.5 : 1.5,
         fillColor: isMain ? "#D97706" : "#14B8A6",
-        fillOpacity: isMain ? 0.24 : 0.14,
+        fillOpacity: isMain ? 0.22 : 0.12,
       }).addTo(map);
 
       const dotHtml = `
-        <div style="position:relative;display:flex;align-items:center;justify-content:center;width:24px;height:24px;">
+        <div style="position:relative;display:flex;align-items:center;justify-content:center;width:26px;height:26px;">
           <span style="position:absolute;inset:0;border-radius:9999px;background:${isMain ? "#B45309" : "#0F766E"};opacity:0.28;transform:scale(1.5);"></span>
           <span style="position:relative;width:12px;height:12px;border-radius:9999px;background:${isMain ? "#B45309" : "#0F766E"};border:2.5px solid #FFFFFF;box-shadow:0 2px 8px rgba(0,0,0,0.28);"></span>
         </div>`;
@@ -545,22 +755,34 @@ export default function InteractiveMapClient({
       const icon = L.divIcon({
         html: dotHtml,
         className: "jarvis-map-pin",
-        iconSize: [24, 24],
-        iconAnchor: [12, 12],
+        iconSize: [26, 26],
+        iconAnchor: [13, 13],
       });
 
       const marker = L.marker([lat, lng], { icon }).addTo(map);
-      marker.bindPopup(
-        `<div style="font-family:system-ui,sans-serif;min-width:150px;">
-          <strong style="font-size:14px;color:#18181B;">${pin.name}</strong>
-          ${pin.note ? `<p style="margin:4px 0 0;font-size:12px;color:#52525B;">${pin.note}</p>` : ""}
-        </div>`
-      );
-      marker.on("click", () => setActivePin(pin));
-      if (isMain) {
-        marker.openPopup();
-      }
+      marker.bindTooltip(pin.name, { direction: "top", offset: [0, -10] });
+      marker.on("mouseover", () => {
+        setActivePin(pin);
+        if (hub && pin.name !== hub.name) {
+          const km = calcDistanceKm(Number(hub.lat), Number(hub.lng), lat, lng);
+          highlightRouteKey(pin.name);
+          setHoveredRoute({ from: hub.name, to: pin.name, km, note: pin.note || "" });
+        }
+      });
+      marker.on("mouseout", () => {
+        highlightRouteKey(null);
+        setHoveredRoute(null);
+      });
+      marker.on("click", () => {
+        setActivePin(pin);
+        map.flyTo([lat, lng], Math.max(8, Number(mapCenter.zoom || 7) + 1), { duration: 0.9 });
+      });
     });
+
+    if (list.length > 1) {
+      const bounds = L.latLngBounds(list.map((p) => [Number(p.lat), Number(p.lng)]));
+      map.fitBounds(bounds, { padding: [50, 50], maxZoom: 8 });
+    }
 
     return () => {
       if (mapRef.current) {
@@ -570,12 +792,33 @@ export default function InteractiveMapClient({
     };
   }, [pins, mapCenter]);
 
+  const handleChipHover = (pin) => {
+    setActivePin(pin);
+    if (primaryPin && pin.name !== primaryPin.name) {
+      const km = calcDistanceKm(Number(primaryPin.lat), Number(primaryPin.lng), Number(pin.lat), Number(pin.lng));
+      highlightRouteKey(pin.name);
+      setHoveredRoute({ from: primaryPin.name, to: pin.name, km, note: pin.note || "" });
+    } else {
+      highlightRouteKey(null);
+      setHoveredRoute(null);
+    }
+  };
+
   const focusPin = (pin) => {
     setActivePin(pin);
     if (mapRef.current) {
-      mapRef.current.flyTo([Number(pin.lat), Number(pin.lng)], Math.max(9, Number(mapCenter.zoom || 7) + 2), {
-        duration: 1.0,
-      });
+      if (primaryPin && pin.name !== primaryPin.name) {
+        highlightRouteKey(pin.name);
+        mapRef.current.fitBounds(
+          [
+            [Number(primaryPin.lat), Number(primaryPin.lng)],
+            [Number(pin.lat), Number(pin.lng)],
+          ],
+          { padding: [60, 60], maxZoom: 9 }
+        );
+      } else {
+        mapRef.current.flyTo([Number(pin.lat), Number(pin.lng)], 8, { duration: 0.9 });
+      }
     }
   };
 
@@ -598,6 +841,11 @@ export default function InteractiveMapClient({
                   <button
                     key={p.id || p.name}
                     type="button"
+                    onMouseEnter={() => handleChipHover(p)}
+                    onMouseLeave={() => {
+                      highlightRouteKey(null);
+                      setHoveredRoute(null);
+                    }}
                     onClick={() => focusPin(p)}
                     className={`inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-sm border transition cursor-pointer ${
                       selected
@@ -618,16 +866,28 @@ export default function InteractiveMapClient({
       <div className="relative overflow-hidden rounded-3xl border border-[var(--color-border)] bg-[var(--color-surface)] shadow-sm">
         <div ref={containerRef} className={`w-full ${heightClass} z-0`} />
 
-        {activePin && (
-          <div className="absolute bottom-4 left-4 right-4 md:right-auto md:max-w-sm z-[400] rounded-2xl border border-[var(--color-border)] bg-[var(--color-surface)]/95 backdrop-blur-md p-4 shadow-lg">
+        {(hoveredRoute || activePin) && (
+          <div className="absolute bottom-4 left-4 right-4 md:right-auto md:max-w-md z-[400] rounded-2xl border border-[var(--color-border)] bg-[var(--color-surface)]/95 backdrop-blur-md p-4 shadow-lg">
             <div className="flex items-start gap-3">
               <div className="mt-0.5 rounded-full bg-[var(--color-accent)]/12 p-2 text-[var(--color-accent)]">
                 <Compass className="h-4 w-4" />
               </div>
-              <div>
-                <p className="font-display text-lg font-semibold text-[var(--color-ink)]">{activePin.name}</p>
-                {activePin.note && <p className="mt-1 text-sm text-[var(--color-muted)]">{activePin.note}</p>}
-              </div>
+              {hoveredRoute ? (
+                <div>
+                  <p className="font-display text-lg font-semibold text-[var(--color-ink)] inline-flex items-center gap-1.5">
+                    <span>{hoveredRoute.from}</span>
+                    <ArrowRight className="h-4 w-4 text-[var(--color-accent)]" />
+                    <span>{hoveredRoute.to}</span>
+                  </p>
+                  <p className="mt-0.5 text-xs font-semibold text-[var(--color-accent)]">~{hoveredRoute.km} km রুট হাইলাইট</p>
+                  {hoveredRoute.note && <p className="mt-1 text-sm text-[var(--color-muted)]">{hoveredRoute.note}</p>}
+                </div>
+              ) : (
+                <div>
+                  <p className="font-display text-lg font-semibold text-[var(--color-ink)]">{activePin.name}</p>
+                  {activePin.note && <p className="mt-1 text-sm text-[var(--color-muted)]">{activePin.note}</p>}
+                </div>
+              )}
             </div>
           </div>
         )}
@@ -652,7 +912,7 @@ import {{ AnimatePresence, motion }} from "motion/react";
 import {{ Layers, Plus, X, ChevronLeft, ChevronRight }} from "lucide-react";
 import {{ fetchSiteConfig, resolveMediaUrl }} from "./SiteImage";
 
-export default function FolderGallery({{ title = "", subtitle = "" }}) {{
+export function FolderGallery({{ title = "", subtitle = "" }}) {{
   const [folders, setFolders] = useState([]);
   const [openFolderId, setOpenFolderId] = useState(null);
   const [lightboxIdx, setLightboxIdx] = useState(-1);
@@ -840,6 +1100,8 @@ export default function FolderGallery({{ title = "", subtitle = "" }}) {{
     </div>
   );
 }}
+
+export default FolderGallery;
 '''
 
 
@@ -855,6 +1117,19 @@ def get_admin_page_jsx(is_bn: bool = False) -> str:
         "tab_photos": "সাইটের ছবি" if is_bn else "Site Photos",
         "tab_albums": "ফোল্ডার অ্যালবাম" if is_bn else "Folder Albums",
         "tab_settings": "লেখা ও ম্যাপ" if is_bn else "Text & Map",
+        "tab_data": "ডেটা এডিটর" if is_bn else "Data Editor",
+        "data_refresh": "রিফ্রেশ" if is_bn else "Refresh",
+        "data_loading": "ডেটা লোড হচ্ছে..." if is_bn else "Loading data...",
+        "data_empty": "এই সাইটে এডিট করার মতো আলাদা কোনো ডেটা টেবিল নেই।" if is_bn else "No custom data tables found for this site.",
+        "data_add_title": "নতুন তথ্য যোগ করুন" if is_bn else "Add New Item",
+        "data_add_btn": "যোগ করুন" if is_bn else "Add Item",
+        "data_edit_btn": "এডিট" if is_bn else "Edit",
+        "data_save_btn": "সেভ" if is_bn else "Save",
+        "data_cancel_btn": "বাতিল" if is_bn else "Cancel",
+        "data_del_btn": "ডিলিট" if is_bn else "Delete",
+        "data_del_confirm": "আপনি কি সত্যিই এই তথ্যটি মুছে ফেলতে চান?" if is_bn else "Are you sure you want to delete this item?",
+        "data_load_err": "ডেটা লোড করতে সমস্যা হয়েছে।" if is_bn else "Could not load table data.",
+        "data_save_err": "তথ্য সেভ করা যায়নি।" if is_bn else "Could not save changes.",
         "upload_btn": "নতুন ছবি বেছে নিন" if is_bn else "Choose New Photo",
         "reset_btn": "আগেরটা ফিরিয়ে আনুন" if is_bn else "Reset Default",
         "saved": "সেভ হয়ে গেছে!" if is_bn else "Saved!",
@@ -877,11 +1152,11 @@ import {{ useEffect, useState }} from "react";
 import Link from "next/link";
 import {{
   ArrowLeft, Check, Layers, MapPin, Plus, RefreshCw,
-  Settings, ShieldCheck, Trash2,
+  Database, Pencil, Settings, ShieldCheck, Trash2, X,
 }} from "lucide-react";
 import {{ clearSiteConfigCache, fetchSiteConfig, resolveMediaUrl }} from "@/components/SiteImage";
 
-const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:5000";
+const API_BASE = (typeof window !== "undefined" && window.location.hostname && window.location.hostname !== "localhost" && window.location.hostname !== "127.0.0.1") ? (process.env.NEXT_PUBLIC_API_URL || "http://localhost:5000").replace("localhost", window.location.hostname).replace("127.0.0.1", window.location.hostname) : (process.env.NEXT_PUBLIC_API_URL || "http://localhost:5000");
 const T = {_js_json(txt)};
 
 function readFileAsDataUrl(file) {{
@@ -891,6 +1166,259 @@ function readFileAsDataUrl(file) {{
     reader.onerror = () => reject(new Error("ফাইল পড়া যায়নি"));
     reader.readAsDataURL(file);
   }});
+}}
+
+function DataEditorTab({{ apiBase, pin }}) {{
+  const [tables, setTables] = useState([]);
+  const [activeTable, setActiveTable] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [errMsg, setErrMsg] = useState("");
+  const [okMsg, setOkMsg] = useState("");
+  const [newRow, setNewRow] = useState({{}});
+  const [editId, setEditId] = useState(null);
+  const [editRow, setEditRow] = useState({{}});
+
+  async function loadTables() {{
+    setLoading(true);
+    setErrMsg("");
+    try {{
+      const r = await fetch(`${{apiBase}}/api/admin/tables`, {{
+        headers: {{ "x-admin-pin": pin }},
+      }});
+      const d = await r.json();
+      if (!r.ok || !d.ok) {{
+        setErrMsg(d.error || T.data_load_err);
+      }} else {{
+        const list = Array.isArray(d.tables) ? d.tables : [];
+        setTables(list);
+        if (list.length > 0 && (!activeTable || !list.some((x) => x.name === activeTable))) {{
+          setActiveTable(list[0].name);
+        }}
+      }}
+    }} catch (e) {{
+      setErrMsg(T.data_load_err);
+    }} finally {{
+      setLoading(false);
+    }}
+  }}
+
+  useEffect(() => {{
+    if (pin) loadTables();
+  }}, [pin]);
+
+  const current = tables.find((t) => t.name === activeTable) || tables[0] || null;
+  const editableCols = current ? (current.columns || []).filter((c) => c.name !== current.pkCol) : [];
+
+  async function handleAddRow(e) {{
+    e.preventDefault();
+    if (!current) return;
+    setErrMsg("");
+    setOkMsg("");
+    try {{
+      const r = await fetch(`${{apiBase}}/api/admin/tables/${{current.name}}`, {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json", "x-admin-pin": pin }},
+        body: JSON.stringify(newRow),
+      }});
+      const d = await r.json();
+      if (!r.ok || !d.ok) {{
+        setErrMsg(d.error || T.data_save_err);
+      }} else {{
+        setNewRow({{}});
+        setOkMsg(T.saved);
+        await loadTables();
+      }}
+    }} catch (e2) {{
+      setErrMsg(T.data_save_err);
+    }}
+  }}
+
+  async function handleSaveEdit(rowId) {{
+    if (!current) return;
+    setErrMsg("");
+    setOkMsg("");
+    try {{
+      const r = await fetch(`${{apiBase}}/api/admin/tables/${{current.name}}/${{rowId}}`, {{
+        method: "PUT",
+        headers: {{ "Content-Type": "application/json", "x-admin-pin": pin }},
+        body: JSON.stringify(editRow),
+      }});
+      const d = await r.json();
+      if (!r.ok || !d.ok) {{
+        setErrMsg(d.error || T.data_save_err);
+      }} else {{
+        setEditId(null);
+        setEditRow({{}});
+        setOkMsg(T.saved);
+        await loadTables();
+      }}
+    }} catch (e2) {{
+      setErrMsg(T.data_save_err);
+    }}
+  }}
+
+  async function handleDeleteRow(rowId) {{
+    if (!current) return;
+    if (typeof window !== "undefined" && !window.confirm(T.data_del_confirm)) return;
+    setErrMsg("");
+    setOkMsg("");
+    try {{
+      const r = await fetch(`${{apiBase}}/api/admin/tables/${{current.name}}/${{rowId}}`, {{
+        method: "DELETE",
+        headers: {{ "x-admin-pin": pin }},
+      }});
+      const d = await r.json();
+      if (!r.ok || !d.ok) {{
+        setErrMsg(d.error || T.data_save_err);
+      }} else {{
+        setOkMsg(T.saved);
+        await loadTables();
+      }}
+    }} catch (e2) {{
+      setErrMsg(T.data_save_err);
+    }}
+  }}
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap gap-2">
+          {{tables.map((t) => (
+            <button
+              key={{t.name}}
+              type="button"
+              onClick={{() => {{ setActiveTable(t.name); setNewRow({{}}); setEditId(null); }}}}
+              className={{`rounded-full px-4 py-2 text-sm border cursor-pointer ${{
+                current && current.name === t.name
+                  ? "bg-[var(--color-ink)] text-[var(--color-bg)] border-[var(--color-ink)]"
+                  : "bg-[var(--color-surface)] text-[var(--color-ink)] border-[var(--color-border)]"
+              }}`}}
+            >
+              {{t.name}} ({{t.count}})
+            </button>
+          ))}}
+        </div>
+        <button
+          type="button"
+          onClick={{loadTables}}
+          className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--color-border)] bg-[var(--color-surface)] px-3.5 py-2 text-xs font-semibold cursor-pointer"
+        >
+          <RefreshCw className="h-3.5 w-3.5" /> {{T.data_refresh}}
+        </button>
+      </div>
+
+      {{errMsg && <div className="rounded-2xl border border-red-400/50 bg-red-500/10 px-4 py-3 text-sm text-red-500">{{errMsg}}</div>}}
+      {{okMsg && <div className="rounded-2xl border border-emerald-400/50 bg-emerald-500/10 px-4 py-3 text-sm text-emerald-600">{{okMsg}}</div>}}
+
+      {{loading && tables.length === 0 && (
+        <div className="rounded-3xl border border-[var(--color-border)] bg-[var(--color-surface)] p-8 text-center text-sm opacity-75">
+          {{T.data_loading}}
+        </div>
+      )}}
+
+      {{!loading && !current && (
+        <div className="rounded-3xl border border-[var(--color-border)] bg-[var(--color-surface)] p-8 text-center text-sm opacity-75">
+          {{T.data_empty}}
+        </div>
+      )}}
+
+      {{current && (
+        <div className="space-y-6">
+          <form onSubmit={{handleAddRow}} className="rounded-3xl border border-[var(--color-border)] bg-[var(--color-surface)] p-5 space-y-4">
+            <div className="flex items-center gap-2 text-sm font-semibold">
+              <Plus className="h-4 w-4" /> {{T.data_add_title}} ({{current.name}})
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+              {{editableCols.map((col) => (
+                <div key={{col.name}} className="space-y-1">
+                  <label className="block text-xs font-medium opacity-75">{{col.name}}</label>
+                  <input
+                    value={{newRow[col.name] ?? ""}}
+                    onChange={{(e) => setNewRow((prev) => ({{ ...prev, [col.name]: e.target.value }}))}}
+                    placeholder={{col.name}}
+                    className="w-full rounded-xl border border-[var(--color-border)] bg-[var(--color-bg)] px-3.5 py-2 text-sm"
+                  />
+                </div>
+              ))}}
+            </div>
+            <button type="submit" className="rounded-xl bg-[var(--color-accent)] px-5 py-2.5 text-sm font-semibold text-[var(--color-accent-ink)] cursor-pointer">
+              {{T.data_add_btn}}
+            </button>
+          </form>
+
+          <div className="space-y-3">
+            {{(current.rows || []).map((row) => {{
+              const rid = row[current.pkCol];
+              const isEditing = editId === rid;
+              return (
+                <div key={{String(rid)}} className="rounded-2xl border border-[var(--color-border)] bg-[var(--color-surface)] p-4">
+                  {{isEditing ? (
+                    <div className="space-y-3">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                        {{editableCols.map((col) => (
+                          <div key={{col.name}} className="space-y-1">
+                            <label className="block text-xs font-medium opacity-75">{{col.name}}</label>
+                            <input
+                              value={{editRow[col.name] ?? ""}}
+                              onChange={{(e) => setEditRow((prev) => ({{ ...prev, [col.name]: e.target.value }}))}}
+                              className="w-full rounded-xl border border-[var(--color-border)] bg-[var(--color-bg)] px-3 py-2 text-sm"
+                            />
+                          </div>
+                        ))}}
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={{() => handleSaveEdit(rid)}}
+                          className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--color-accent)] px-4 py-2 text-xs font-semibold text-[var(--color-accent-ink)] cursor-pointer"
+                        >
+                          <Check className="h-3.5 w-3.5" /> {{T.data_save_btn}}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={{() => {{ setEditId(null); setEditRow({{}}); }}}}
+                          className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--color-border)] px-4 py-2 text-xs font-semibold cursor-pointer"
+                        >
+                          <X className="h-3.5 w-3.5" /> {{T.data_cancel_btn}}
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-x-5 gap-y-1.5 flex-1">
+                        {{editableCols.map((col) => (
+                          <div key={{col.name}} className="text-sm">
+                            <span className="text-xs opacity-60 mr-1.5">{{col.name}}:</span>
+                            <span className="font-medium break-words">{{String(row[col.name] ?? "")}}</span>
+                          </div>
+                        ))}}
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={{() => {{ setEditId(rid); setEditRow({{ ...row }}); }}}}
+                          className="inline-flex items-center gap-1 rounded-xl border border-[var(--color-border)] px-3 py-1.5 text-xs font-semibold cursor-pointer"
+                        >
+                          <Pencil className="h-3.5 w-3.5" /> {{T.data_edit_btn}}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={{() => handleDeleteRow(rid)}}
+                          className="inline-flex items-center gap-1 rounded-xl border border-red-400/40 px-3 py-1.5 text-xs font-semibold text-red-500 cursor-pointer"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" /> {{T.data_del_btn}}
+                        </button>
+                      </div>
+                    </div>
+                  )}}
+                </div>
+              );
+            }})}}
+          </div>
+        </div>
+      )}}
+    </div>
+  );
 }}
 
 export default function AdminPage() {{
@@ -1176,6 +1704,7 @@ export default function AdminPage() {{
           ["photos", T.tab_photos, Settings],
           ["albums", T.tab_albums, Layers],
           ["settings", T.tab_settings, MapPin],
+          ["data", T.tab_data, MapPin],
         ].map(([key, label, Icon]) => (
           <button
             key={{key}}
@@ -1233,6 +1762,9 @@ export default function AdminPage() {{
       )}}
 
       {{/* ট্যাব ২: ফোল্ডার ফটো অ্যালবাম */}}
+      {{/* ট্যাব ৪: ডায়নামিক ডেটা এডিটর */}}
+      {{tab === "data" && <DataEditorTab apiBase={{API_BASE}} pin={{pin}} />}}
+
       {{tab === "albums" && (
         <div className="space-y-6">
           <form onSubmit={{handleCreateFolder}} className="rounded-3xl border border-[var(--color-border)] bg-[var(--color-surface)] p-5 flex flex-col sm:flex-row gap-3">
@@ -1393,4 +1925,126 @@ export default function AdminPage() {{
     </main>
   );
 }}
+'''
+
+
+def get_motion_studio_jsx() -> str:
+    """প্রি-টেস্টেড GSAP + ScrollTrigger অ্যানিমেশন, পেজ ট্রানজিশন, স্ক্রল বার ও ম্যাগনেটিক হোভার ইঞ্জিন।"""
+    return r'''"use client";
+
+import { useEffect, useRef } from "react";
+import { usePathname } from "next/navigation";
+import gsap from "gsap";
+import { ScrollTrigger } from "gsap/ScrollTrigger";
+
+export default function MotionStudio({ children }) {
+  const pathname = usePathname();
+  const rootRef = useRef(null);
+  const barRef = useRef(null);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (reduced) return;
+
+    gsap.registerPlugin(ScrollTrigger);
+
+    const cleanupFns = [];
+    const ctx = gsap.context(() => {
+      // ১. পেজ খুললে বা রুট বদলালে স্মুথ পেজ ট্রানজিশন
+      if (rootRef.current) {
+        gsap.fromTo(
+          rootRef.current,
+          { opacity: 0, y: 14 },
+          { opacity: 1, y: 0, duration: 0.45, ease: "power2.out", clearProps: "transform" }
+        );
+      }
+
+      // ২. একদম ওপরে চিকন স্ক্রল প্রগ্রেস বার
+      if (barRef.current) {
+        gsap.set(barRef.current, { scaleX: 0 });
+        gsap.to(barRef.current, {
+          scaleX: 1,
+          ease: "none",
+          scrollTrigger: {
+            trigger: document.documentElement,
+            start: "top top",
+            end: "bottom bottom",
+            scrub: 0.25,
+          },
+        });
+      }
+
+      // ৩. স্ক্রল করার সাথে সাথে সেকশন ও কার্ডগুলো প্রাণবন্তভাবে ভেসে ওঠা
+      const container = rootRef.current || document;
+      const targets = Array.from(container.querySelectorAll("main > section, [data-reveal]"));
+      targets.forEach((el, idx) => {
+        if (idx === 0 && el.tagName === "SECTION") return;
+        const rect = el.getBoundingClientRect();
+        if (rect.top < window.innerHeight * 0.85) return;
+        gsap.fromTo(
+          el,
+          { opacity: 0, y: 28 },
+          {
+            opacity: 1,
+            y: 0,
+            duration: 0.65,
+            ease: "power3.out",
+            clearProps: "transform",
+            scrollTrigger: {
+              trigger: el,
+              start: "top 88%",
+              once: true,
+            },
+          }
+        );
+      });
+
+      // ৪. বাটনগুলোতে হালকা ম্যাগনেটিক হোভার ইফেক্ট
+      const magnetics = Array.from(
+        container.querySelectorAll("[data-magnetic], main a.rounded-full, main button.rounded-full")
+      ).slice(0, 24);
+
+      magnetics.forEach((btn) => {
+        const onMove = (e) => {
+          const r = btn.getBoundingClientRect();
+          const dx = (e.clientX - (r.left + r.width / 2)) * 0.14;
+          const dy = (e.clientY - (r.top + r.height / 2)) * 0.18;
+          gsap.to(btn, { x: dx, y: dy, duration: 0.25, ease: "power2.out" });
+        };
+        const onLeave = () => {
+          gsap.to(btn, { x: 0, y: 0, duration: 0.45, ease: "elastic.out(1, 0.45)", clearProps: "transform" });
+        };
+        btn.addEventListener("mousemove", onMove);
+        btn.addEventListener("mouseleave", onLeave);
+        cleanupFns.push(() => {
+          btn.removeEventListener("mousemove", onMove);
+          btn.removeEventListener("mouseleave", onLeave);
+        });
+      });
+    }, rootRef);
+
+    const timer = window.setTimeout(() => ScrollTrigger.refresh(), 260);
+
+    return () => {
+      window.clearTimeout(timer);
+      cleanupFns.forEach((fn) => fn());
+      ctx.revert();
+    };
+  }, [pathname]);
+
+  return (
+    <>
+      <div
+        ref={barRef}
+        aria-hidden="true"
+        className="fixed top-0 left-0 right-0 h-[3px] bg-[var(--color-accent)] origin-left scale-x-0 z-[60] pointer-events-none"
+      />
+      <div ref={rootRef} className="flex-1 flex flex-col">
+        {children}
+      </div>
+    </>
+  );
+}
+
 '''

@@ -1,3 +1,6 @@
+import jarvis_fx
+import stt_normalizer
+import credit_tracker
 import os
 import random
 import re
@@ -136,10 +139,11 @@ class JarvisEngine(QObject):
     hide_hud_req = Signal()
     show_hud_req = Signal()
     wake_triggered = Signal(str)
+    voice_changed = Signal(str)
 
     def __init__(self):
         super().__init__()
-        self.voice_name = os.environ.get("JARVIS_VOICE", "bn-BD-PradeepNeural").strip()
+        self.voice_name = os.environ.get("JARVIS_VOICE", "bn-IN-BashkarNeural").strip()
         self.conversation_mode = os.environ.get("CONVERSATION_MODE", "1").strip() != "0"
         self.wake_ack_voice = os.environ.get("WAKE_ACK_VOICE", "1").strip() != "0"
 
@@ -159,8 +163,8 @@ class JarvisEngine(QObject):
         self.shutdown_flag = False
         self._last_spoken_text = ""
 
-        pygame.mixer.init(frequency=24000)
-        self.sfx = SFXEngine(sample_rate=24000)
+        pygame.mixer.init(frequency=44100, size=-16, channels=2, buffer=1024)
+        self.sfx = SFXEngine(sample_rate=44100)
 
         self.living_os = LivingOSEngine(
             base_dir=BASE_DIR,
@@ -237,6 +241,8 @@ class JarvisEngine(QObject):
     def _is_current(self, sid: int, abort_ev: threading.Event | None = None) -> bool:
         if self.shutdown_flag:
             return False
+        if sid == -1:
+            return abort_ev is None or not abort_ev.is_set()
         if abort_ev is not None and abort_ev.is_set():
             return False
         with self.session_lock:
@@ -297,6 +303,20 @@ class JarvisEngine(QObject):
     def toggle_wake_word(self):
         enabled = self.voice.toggle_wake()
         msg = "হ্যান্ডস-ফ্রি 'জার্ভিস' ওয়েক-ওয়ার্ড চালু হয়েছে।" if enabled else "হ্যান্ডস-ফ্রি ওয়েক-ওয়ার্ড বন্ধ রাখা হয়েছে।"
+        self.subtitle_changed.emit(msg)
+
+    def toggle_voice_gender(self):
+        if "Nabanita" in (self.voice_name or ""):
+            self.voice_name = "bn-IN-BashkarNeural"
+            self.voice_changed.emit("male")
+            self._trigger_power_fx("power", "VOICE: BASHKAR (MALE)")
+            msg = "ছেলে কণ্ঠ (ভাস্কর) চালু হয়েছে।"
+        else:
+            self.voice_name = "bn-BD-NabanitaNeural"
+            self.voice_changed.emit("female")
+            self._trigger_power_fx("power", "VOICE: NABANITA (FEMALE)")
+            msg = "মেয়ে কণ্ঠ (নবনীতা) চালু হয়েছে।"
+        self.sfx.play("ack")
         self.subtitle_changed.emit(msg)
 
     def toggle_chat_mode(self):
@@ -397,6 +417,26 @@ class JarvisEngine(QObject):
         except Exception:
             return False
 
+    def _looks_incomplete_sentence(self, text: str) -> bool:
+        t = (text or "").strip().lower()
+        if not t:
+            return False
+        long_cues = (
+            "ডিটেইলস বলছি", "বিস্তারিত বলছি", "শোনো আমি বলছি", "লম্বা করে বলছি",
+            "let me explain", "listen carefully", "i want to explain",
+        )
+        if any(c in t for c in long_cues):
+            return True
+        words = t.replace("।", " ").replace(",", " ").split()
+        if len(words) < 4:
+            return False
+        tail_words = {
+            "আর", "তারপর", "এবং", "মানে", "হচ্ছে", "যেমন", "কিন্তু", "আবার", "যাতে",
+            "সেখানে", "ওখানে", "নিচে", "উপরে", "সাথে", "থাকবে", "করে",
+            "and", "then", "also", "like", "with", "where", "because", "so", "but",
+        }
+        return words[-1] in tail_words
+
     def _record_and_respond(
         self,
         sid: int,
@@ -457,9 +497,9 @@ class JarvisEngine(QObject):
             self.state_changed.emit("idle")
             self.route_badge_changed.emit("")
             if follow_up:
-                self.subtitle_changed.emit("স্ট্যান্ডবাইয়ে আছি। ডাকতে চাইলে শুধু 'জার্ভিস' বলো।")
+                self.subtitle_changed.emit("স্ট্যান্ডবাইয়ে আছি। ডাকতে চাইলে শুধু 'জার্ভিস' বলো।")
             else:
-                self.subtitle_changed.emit("কোনো কথা শোনা যায়নি, আবার 'জার্ভিস' বলে বলো।")
+                self.subtitle_changed.emit("কোনো কথা শোনা যায়নি, আবার 'জার্ভিস' বলে বলো।")
             return
 
         self.sfx.play("ack")
@@ -485,10 +525,43 @@ class JarvisEngine(QObject):
             self.state_changed.emit("idle")
             self.route_badge_changed.emit("")
             if follow_up:
-                self.subtitle_changed.emit("স্ট্যান্ডবাইয়ে আছি। ডাকতে চাইলে শুধু 'জার্ভিস' বলো।")
+                self.subtitle_changed.emit("স্ট্যান্ডবাইয়ে আছি। ডাকতে চাইলে শুধু 'জার্ভিস' বলো।")
             else:
-                self.subtitle_changed.emit("কথাটা পরিষ্কার বোঝা যায়নি, আরেকবার বলো।")
+                self.subtitle_changed.emit("কথাটা পরিষ্কার বোঝা যায়নি, আরেকবার বলো।")
             return
+
+        # বাক্য অসম্পূর্ণ মনে হলে (মাঝখানে থেমে গেলে) বাড়তি ১ বার শোনার সুযোগ দিয়ে কথা জোড়া দেওয়া
+        for _ in range(2):
+            if not self._looks_incomplete_sentence(user_text):
+                break
+            self.state_changed.emit("listening")
+            self.route_badge_changed.emit("MORE 👂")
+            self.subtitle_changed.emit("বাকিটা বলো, শুনছি...")
+            cont_fin = threading.Event()
+            try:
+                more_audio, more_sr, more_heard = self.voice.record_utterance(
+                    is_current_cb=lambda: self._is_current(sid, abort_ev),
+                    finish_ev=cont_fin,
+                    abort_ev=abort_ev,
+                    follow_up=True,
+                    sfx_tail_delay=0.08,
+                    long_mode=True,
+                )
+            except Exception:
+                break
+            if not self._is_current(sid, abort_ev):
+                self.is_processing = False
+                return
+            if not more_heard or more_audio is None or len(more_audio) < more_sr * 0.25:
+                break
+            self.state_changed.emit("thinking")
+            try:
+                extra_txt = (self.voice.transcribe(more_audio, more_sr) or "").strip()
+            except Exception:
+                extra_txt = ""
+            if not extra_txt:
+                break
+            user_text = f"{user_text} {extra_txt}".strip()
 
         self.subtitle_changed.emit(f"তুমি: {user_text}")
         self._process_command(user_text, sid, abort_ev, from_followup=follow_up)
@@ -552,6 +625,323 @@ class JarvisEngine(QObject):
         self.tts_queue.put((sid, "__DONE__"))
         return True
 
+    def _trigger_power_fx(self, fx_kind: str, label: str = ""):
+        """সুপারপাওয়ার এনার্জি শকওয়েভ ও লাইভ কোড ফোর্জ প্যানেল চালু করে।"""
+        try:
+            jarvis_fx.dispatch(fx_kind, label)
+        except Exception:
+            pass
+        try:
+            cb = getattr(self, "power_fx_callback", None)
+            if callable(cb):
+                cb(fx_kind, label)
+        except Exception:
+            pass
+
+    def announce_big_task_done(self, msg: str, badge: str = "DONE ✅"):
+        """ব্যাকগ্রাউন্ডের বড় কাজ শেষ হলে কাউকে বাধা না দিয়ে সুন্দরভাবে ঘোষণা করে।"""
+        deadline = time.time() + 10.0
+        while time.time() < deadline and (self.is_listening or self.is_processing or self._is_audio_busy()):
+            if self.shutdown_flag:
+                return
+            time.sleep(0.25)
+        if self.shutdown_flag:
+            return
+        with self.session_lock:
+            sid = self.session_id
+            self._allow_followup = False
+        self.cancel_speech_event.clear()
+        self.sfx.play("ack")
+        self.route_badge_changed.emit(badge)
+        self.subtitle_changed.emit(msg)
+        self.tts_queue.put((sid, msg))
+        self.tts_queue.put((sid, "__DONE__"))
+
+    def _try_fast_side_task(self, text: str) -> tuple[bool, str, str]:
+        """$0-credit fast side tasks (scroll, tabs, refresh, zoom, credit check, voice switch, apps/web)."""
+        import ctypes
+        import shutil
+        import subprocess
+        import webbrowser
+
+        low = (text or "").strip().lower()
+        if not low:
+            return False, "", ""
+
+        u32 = ctypes.windll.user32
+
+        def _tap_vk(vk_code: int, times: int = 1):
+            for _ in range(times):
+                u32.keybd_event(vk_code, 0, 0, 0)
+                u32.keybd_event(vk_code, 0, 2, 0)
+
+        def _hotkey(*vk_codes: int):
+            for vk in vk_codes:
+                u32.keybd_event(vk, 0, 0, 0)
+            for vk in reversed(vk_codes):
+                u32.keybd_event(vk, 0, 2, 0)
+
+        # -1. প্রজেক্ট ZIP এক্সপোর্ট, ফোনে দেখার লিংক ও আনডু ($0 ক্রেডিট)
+        def _get_wb():
+            wb_i = getattr(self.brain, "web_builder", None)
+            if wb_i is not None:
+                return wb_i
+            for _v in vars(self.brain).values():
+                if type(_v).__name__ == "WebBuilder":
+                    return _v
+            return None
+
+        if any(c in low for c in ("বানানো সাইট", "আমার সাইটগুলো", "সব সাইট দেখাও", "প্রজেক্ট লিস্ট", "প্রজেক্টগুলো", "my websites", "list projects", "saved websites", "show projects")) and len(low) < 65:
+            wb_i = _get_wb()
+            if wb_i is not None and hasattr(wb_i, "list_saved_projects"):
+                ok_p, msg_p = wb_i.list_saved_projects()
+                self._trigger_power_fx("power", "SAVED SITES")
+                return True, msg_p, "SITES 📂"
+
+        # পুরোনো সেভ থাকা সাইট সরাসরি চালু করা ($0 খরচ)
+        _is_new_build = any(b in low for b in ("বানা", "তৈরি", "build", "create", "make a", "develop", "এডিট", "edit"))
+        _wants_launch = any(o in low for o in ("খোল", "খুলে", "ওপেন", "চালু", "open", "launch", "start", "run"))
+        _mentions_site = any(s in low for s in ("সাইট", "ওয়েবসাইট", "ওয়েবসাইট", "প্রজেক্ট", "পোর্টফোলিও", "রেস্টুরেন্ট", "নিউজ", "টিক-ট্যাক-টো", "portfolio", "restaurant", "project", "website"))
+        if _wants_launch and _mentions_site and not _is_new_build and len(low) < 75:
+            wb_i = _get_wb()
+            if wb_i is not None and hasattr(wb_i, "_find_project_dir"):
+                q_clean = low
+                for fw in (
+                    "আমার", "বানানো", "তৈরি করা", "সাইটটা", "সাইটটি", "সাইট",
+                    "ওয়েবসাইটটা", "ওয়েবসাইটটা", "ওয়েবসাইট", "ওয়েবসাইট", "প্রজেক্টটা", "প্রজেক্ট",
+                    "চালু করো", "চালু করে দাও", "চালু", "খুলে দাও", "খোলো", "খোল", "ওপেন করো", "ওপেন",
+                    "একটু", "দাও", "করো", "দেখাও", "open", "launch", "start", "run", "my",
+                    "website", "site", "project", "the",
+                ):
+                    q_clean = q_clean.replace(fw, " ")
+                q_clean = " ".join(q_clean.split()).strip()
+                # বাংলা নামকে ইংরেজি ফোল্ডার হিন্টে ম্যাপ করা
+                q_map = {
+                    "পোর্টফোলিও": "portfolio",
+                    "রেস্টুরেন্ট": "restaurant",
+                    "নিউজ": "news",
+                    "টিক-ট্যাক-টো": "tic",
+                    "গেম": "game",
+                }
+                for bk, ev in q_map.items():
+                    if bk in q_clean:
+                        q_clean = ev
+                        break
+                found_dir = wb_i._find_project_dir(q_clean)
+                if found_dir is not None:
+                    self.subtitle_changed.emit(f"'{found_dir.name}' সাইটটা চালু করছি ($0)...")
+                    self._trigger_power_fx("power", f"LAUNCH: {found_dir.name}")
+                    ok_run, msg_run = wb_i.launch_project(project_query=found_dir.name)
+                    return True, msg_run, ("LAUNCH 🚀" if ok_run else "INFO")
+
+        if any(c in low for c in ("জিপ করো", "জিপ বানাও", "জিপ ফাইল", "এক্সপোর্ট করো", "export zip", "zip project", "make zip")) and len(low) < 60:
+            wb_i = _get_wb()
+            if wb_i is not None and hasattr(wb_i, "export_project_zip"):
+                ok_z, msg_z = wb_i.export_project_zip()
+                self._trigger_power_fx("power", "EXPORT ZIP" if ok_z else "ZIP INFO")
+                return True, msg_z, "EXPORT 📦"
+
+        if any(c in low for c in ("ফোনে দেখ", "মোবাইলে দেখ", "ফোনের লিংক", "শেয়ার লিংক", "শেয়ার লিংক", "phone link", "lan link", "share link")) and len(low) < 60:
+            wb_i = _get_wb()
+            if wb_i is not None and hasattr(wb_i, "get_phone_share_info"):
+                ok_l, msg_l = wb_i.get_phone_share_info()
+                self._trigger_power_fx("power", "PHONE SHARE LINK" if ok_l else "NO SITE")
+                return True, msg_l, "SHARE 📱"
+
+        if any(c in low for c in ("আনডু করো", "আগের অবস্থায় ফেরত", "আগের অবস্থায় ফেরত", "শেষ এডিট বাতিল", "undo edit", "undo website")) and len(low) < 55:
+            wb_i = _get_wb()
+            if wb_i is not None and hasattr(wb_i, "undo_last_edit"):
+                ok_u, msg_u = wb_i.undo_last_edit()
+                self._trigger_power_fx("power", "UNDO EDIT" if ok_u else "UNDO INFO")
+                return True, msg_u, "UNDO ↩️"
+
+        # 0. ক্রেডিট ও খরচের হিসাব ($0 ক্রেডিট)
+        if any(c in low for c in ("কত খরচ", "ক্রেডিট কত", "ক্রেডিট হিসাব", "আজ কত ক্রেডিট", "credit usage", "how much credit", "daily spend")):
+            self._trigger_power_fx("power", "CREDIT REPORT")
+            return True, credit_tracker.get_bengali_summary(), "CREDIT 💳"
+
+        # 1. Live Voice Switch: Female (Nabanita) <-> Male (Bashkar)
+        female_cues = (
+            "female voice", "girl voice", "woman voice", "nabanita",
+            "মেয়ে কণ্ঠ", "মেয়ে কণ্ঠ", "মেয়ে ভয়েস", "মেয়ে ভয়েস",
+            "মেয়েদের গলা", "মেয়েদের গলা", "মেয়েদের কণ্ঠ", "মেয়েদের কণ্ঠ",
+            "ফিমেল ভয়েস", "ফিমেল ভয়েস", "নবনীতা", "মেয়ে গলা", "মেয়ে গলা",
+        )
+        male_cues = (
+            "male voice", "boy voice", "man voice", "bashkar",
+            "ছেলে কণ্ঠ", "ছেলে ভয়েস", "ছেলে ভয়েস",
+            "ছেলেদের গলা", "ছেলেদের কণ্ঠ", "মেল ভয়েস", "মেল ভয়েস",
+            "ভাস্কর", "ছেলে গলা", "পুরুষ কণ্ঠ",
+        )
+        if any(c in low for c in female_cues):
+            self.voice_name = "bn-BD-NabanitaNeural"
+            self.voice_changed.emit("female")
+            self._trigger_power_fx("power", "VOICE: NABANITA (FEMALE)")
+            return True, "ঠিক আছে, এখন থেকে আমি মেয়ে কণ্ঠে কথা বলবো। বলো, কী সাহায্য করবো?", "VOICE 🎙️"
+
+        if any(c in low for c in male_cues):
+            self.voice_name = "bn-IN-BashkarNeural"
+            self.voice_changed.emit("male")
+            self._trigger_power_fx("power", "VOICE: BASHKAR (MALE)")
+            return True, "ঠিক আছে, এখন থেকে আমি ছেলে কণ্ঠে কথা বলবো। বলো, কী সাহায্য করবো?", "VOICE 🎙️"
+
+        # 2. Active Big Task status or cancel
+        if self.brain.is_big_task_running():
+            cancel_cues = (
+                "বিল্ড বন্ধ", "বিল্ড বাতিল", "কাজটা বন্ধ", "কাজ বন্ধ", "কাজ বাতিল",
+                "ওয়েবসাইট বাতিল", "ওয়েবসাইট বাতিল", "গেম বাতিল", "cancel build", "stop build", "stop big task",
+            )
+            if any(c in low for c in cancel_cues):
+                _, msg = self.brain.cancel_big_task()
+                self._trigger_power_fx("cancel", "CANCELLED")
+                return True, msg, "CANCEL 🛑"
+
+            status_cues = ("কতদূর হলো", "কতদূর হল", "কাজ কতদূর", "কাজ কি শেষ", "কী করছ", "কি করছ", "build status")
+            if any(c in low for c in status_cues):
+                return True, self.brain.get_big_task_status(), "STATUS 🛠️"
+
+        # 3. $0 স্ক্রল, রিফ্রেশ, ট্যাব ও জুম কন্ট্রোল
+        is_build_req = any(b in low for b in ("বানা", "তৈরি", "গেম", "build", "create", "make a", "develop"))
+        if not is_build_req and len(low) < 62:
+            if any(w in low for w in ("উপরে স্ক্রল", "উপরে নামা", "উপরে যাও", "scroll up", "page up")):
+                u32.mouse_event(0x0800, 0, 0, 600, 0)
+                self._trigger_power_fx("power", "SCROLL UP")
+                return True, "উপরে স্ক্রল করে দিয়েছি।", "LOCAL ⚡"
+
+            if any(w in low for w in ("স্ক্রল", "scroll down", "scroll", "নিচে নামাও", "আরেকটু নিচে", "নিচে দেখাও")):
+                u32.mouse_event(0x0800, 0, 0, -600, 0)
+                self._trigger_power_fx("power", "SCROLL DOWN")
+                return True, "নিচে স্ক্রল করে দিয়েছি।", "LOCAL ⚡"
+
+            if any(w in low for w in ("রিফ্রেশ", "রিলোড", "refresh", "reload")):
+                _hotkey(0x11, 0x52)  # Ctrl+R
+                self._trigger_power_fx("power", "PAGE REFRESH")
+                return True, "পেজটা রিফ্রেশ করে দিয়েছি।", "LOCAL ⚡"
+
+            if any(w in low for w in ("নতুন ট্যাব", "new tab")):
+                _hotkey(0x11, 0x54)  # Ctrl+T
+                self._trigger_power_fx("power", "NEW TAB")
+                return True, "নতুন ট্যাব খুলে দিয়েছি।", "LOCAL ⚡"
+
+            if any(w in low for w in ("ট্যাব বন্ধ", "এই ট্যাব বন্ধ", "close tab")):
+                _hotkey(0x11, 0x57)  # Ctrl+W
+                self._trigger_power_fx("power", "CLOSE TAB")
+                return True, "ট্যাবটা বন্ধ করে দিয়েছি।", "LOCAL ⚡"
+
+            if any(w in low for w in ("পরের ট্যাব", "নেক্সট ট্যাব", "next tab")):
+                _hotkey(0x11, 0x09)  # Ctrl+Tab
+                self._trigger_power_fx("power", "NEXT TAB")
+                return True, "পরের ট্যাবে চলে গেছি।", "LOCAL ⚡"
+
+            if any(w in low for w in ("আগের ট্যাব", "previous tab", "prev tab")):
+                _hotkey(0x11, 0x10, 0x09)  # Ctrl+Shift+Tab
+                self._trigger_power_fx("power", "PREVIOUS TAB")
+                return True, "আগের ট্যাবে ফিরে গেছি।", "LOCAL ⚡"
+
+            if any(w in low for w in ("জুম ইন", "বড় করো", "বড় করো", "zoom in")):
+                _hotkey(0x11, 0xBB)  # Ctrl++
+                self._trigger_power_fx("power", "ZOOM IN")
+                return True, "একটু জুম ইন করে দিয়েছি।", "LOCAL ⚡"
+
+            if any(w in low for w in ("জুম আউট", "ছোট করো", "zoom out")):
+                _hotkey(0x11, 0xBD)  # Ctrl+-
+                self._trigger_power_fx("power", "ZOOM OUT")
+                return True, "একটু জুম আউট করে দিয়েছি।", "LOCAL ⚡"
+
+        # 4. Volume control ($0 credit)
+        if any(w in low for w in ("ভলিউম বাড়া", "ভলিউম বাড়া", "সাউন্ড বাড়া", "সাউন্ড বাড়া", "আওয়াজ বাড়া", "আওয়াজ বাড়া", "volume up", "louder")):
+            _tap_vk(0xAF, 6)
+            self._trigger_power_fx("power", "VOLUME UP")
+            return True, "ভলিউম বাড়িয়ে দিয়েছি।", "POWER ⚡"
+
+        if any(w in low for w in ("ভলিউম কমা", "সাউন্ড কমা", "আওয়াজ কমা", "আওয়াজ কমা", "volume down", "quieter", "volume low")):
+            _tap_vk(0xAE, 6)
+            self._trigger_power_fx("power", "VOLUME DOWN")
+            return True, "ভলিউম কমিয়ে দিয়েছি।", "POWER ⚡"
+
+        if any(w in low for w in ("ভলিউম মিউট", "সাউন্ড মিউট", "সাউন্ড বন্ধ", "mute volume", "mute audio", "আনমিউট", "unmute")):
+            _tap_vk(0xAD, 1)
+            self._trigger_power_fx("power", "AUDIO MUTE")
+            return True, "সাউন্ড মিউট টগল করে দিয়েছি।", "POWER ⚡"
+
+        # 5. Smart Instant App & Web Launcher ($0 credit)
+        wants_open = any(o in low for o in ("খোল", "খুলে", "ওপেন", "চালু", "ঢোক", "যাও", "open", "launch", "start", "go to"))
+
+        if wants_open and not is_build_req and len(low) < 75:
+            if any(w in low for w in ("ফাইল এক্সপ্লোরার", "ফাইল ম্যানেজার", "file explorer", "open explorer", "this pc", "দিস পিসি")):
+                subprocess.Popen(["explorer.exe"])
+                self._trigger_power_fx("power", "LAUNCHING EXPLORER")
+                return True, "ফাইল এক্সপ্লোরার খুলে দিয়েছি।", "POWER ⚡"
+
+            if any(w in low for w in ("ক্রোম খোল", "ক্রোম ওপেন", "গুগল ক্রোম", "open chrome", "launch chrome")) and len(low) < 48:
+                subprocess.Popen(["cmd", "/c", "start", "", "chrome"], creationflags=0x08000000)
+                self._trigger_power_fx("power", "LAUNCHING CHROME")
+                return True, "গুগল ক্রোম খুলে দিয়েছি।", "POWER ⚡"
+
+            def _find_office_exe(exe_name: str) -> str | None:
+                found = shutil.which(exe_name)
+                if found:
+                    return found
+                roots = [
+                    Path("C:/Program Files/Microsoft Office/root/Office16"),
+                    Path("C:/Program Files (x86)/Microsoft Office/root/Office16"),
+                    Path("C:/Program Files/Microsoft Office/Office16"),
+                ]
+                for r in roots:
+                    cand = r / exe_name
+                    if cand.exists():
+                        return str(cand)
+                return None
+
+            office_apps = [
+                (("excel", "এক্সেল"), "EXCEL.EXE", "https://excel.cloud.microsoft", "এক্সেল", "EXCEL"),
+                (("ms word", "microsoft word", "ওয়ার্ড খোল", "ওয়ার্ড খোল", "open word"), "WINWORD.EXE", "https://docs.google.com", "মাইক্রোসফট ওয়ার্ড", "WORD"),
+                (("powerpoint", "পাওয়ারপয়েন্ট", "পাওয়ারপয়েন্ট"), "POWERPNT.EXE", "https://slides.google.com", "পাওয়ারপয়েন্ট", "POWERPOINT"),
+            ]
+            for keys, exe_name, web_url, bn_name, badge_name in office_apps:
+                if any(k in low for k in keys):
+                    exe_path = _find_office_exe(exe_name)
+                    if exe_path:
+                        subprocess.Popen([exe_path])
+                        self._trigger_power_fx("power", f"LAUNCHING {badge_name}")
+                        return True, f"{bn_name} খুলে দিয়েছি।", "POWER ⚡"
+                    webbrowser.open(web_url)
+                    self._trigger_power_fx("power", f"OPENING {badge_name} WEB")
+                    return True, f"পিসিতে অ্যাপ না থাকায় ব্রাউজারে {bn_name} খুলে দিয়েছি।", "WEB ⚡"
+
+            web_apps = [
+                (("chatgpt", "chat gpt", "চ্যাটজিপিটি", "চ্যাট জিপিটি"), "https://chatgpt.com", "চ্যাটজিপিটি", "CHATGPT"),
+                (("gemini", "জেমিনি", "জেমিনাই"), "https://gemini.google.com", "জেমিনি", "GEMINI"),
+                (("claude", "ক্লড"), "https://claude.ai", "ক্লড", "CLAUDE"),
+                (("deepseek", "ডিপসিক"), "https://chat.deepseek.com", "ডিপসিক", "DEEPSEEK"),
+                (("perplexity", "পারপ্লেক্সিটি"), "https://www.perplexity.ai", "পারপ্লেক্সিটি", "PERPLEXITY"),
+                (("gmail", "জিমেইল", "ইমেইল", "mail"), "https://mail.google.com", "জিমেইল", "GMAIL"),
+                (("google drive", "ড্রাইভ", "open drive", "launch drive"), "https://drive.google.com", "গুগল ড্রাইভ", "GOOGLE DRIVE"),
+                (("google docs", "গুগল ডক্স", "open docs"), "https://docs.google.com", "গুগল ডক্স", "GOOGLE DOCS"),
+                (("google sheets", "গুগল শিট", "open sheets"), "https://sheets.google.com", "গুগল শিটস", "GOOGLE SHEETS"),
+                (("youtube", "ইউটিউব"), "https://www.youtube.com", "ইউটিউব", "YOUTUBE"),
+                (("github", "গিটহাব"), "https://github.com", "গিটহাব", "GITHUB"),
+                (("canva", "ক্যানভা"), "https://www.canva.com", "ক্যানভা", "CANVA"),
+                (("whatsapp", "হোয়াটসঅ্যাপ", "হোয়াটসঅ্যাপ"), "https://web.whatsapp.com", "হোয়াটসঅ্যাপ", "WHATSAPP"),
+                (("facebook", "ফেসবুক"), "https://www.facebook.com", "ফেসবুক", "FACEBOOK"),
+                (("instagram", "ইনস্টাগ্রাম"), "https://www.instagram.com", "ইনস্টাগ্রাম", "INSTAGRAM"),
+                (("linkedin", "লিংকডইন"), "https://www.linkedin.com", "লিংকডইন", "LINKEDIN"),
+                (("google maps", "গুগল ম্যাপ", "ম্যাপস"), "https://maps.google.com", "গুগল ম্যাপস", "MAPS"),
+                (("translate", "ট্রান্সলেট"), "https://translate.google.com", "গুগল ট্রান্সলেট", "TRANSLATE"),
+                (("notion", "নোশন"), "https://www.notion.so", "নোশন", "NOTION"),
+                (("figma", "ফিগমা"), "https://www.figma.com", "ফিগমা", "FIGMA"),
+                (("netflix", "নেটফ্লিক্স"), "https://www.netflix.com", "নেটফ্লিক্স", "NETFLIX"),
+                (("spotify", "স্পটিফাই"), "https://open.spotify.com", "স্পটিফাই", "SPOTIFY"),
+            ]
+            for keys, url, bn_name, badge_name in web_apps:
+                if any(k in low for k in keys):
+                    webbrowser.open(url)
+                    self._trigger_power_fx("power", f"OPENING {badge_name}")
+                    return True, f"{bn_name} খুলে দিয়েছি।", "WEB ⚡"
+
+        return False, "", ""
+
+
     def _process_command(
         self,
         user_text: str,
@@ -563,14 +953,33 @@ class JarvisEngine(QObject):
             if not self._is_current(sid, abort_ev):
                 return
 
-            cleaned_text = strip_leading_wake_word(user_text)
+            # ব্যাকগ্রাউন্ড কাজের কলব্যাক একবারেই যুক্ত করে রাখা
+            self.brain._ensure_big_task_state()
+            if self.brain.on_big_task_done is None:
+                self.brain.on_big_task_done = self.announce_big_task_done
+            if self.brain.on_power_fx is None:
+                self.brain.on_power_fx = self._trigger_power_fx
 
-            # ফলো-আপ/চ্যাট মোডে ইউজার বিদায় বা থামতে বললে শান্তভাবে স্ট্যান্ডবাইয়ে যাবে
+            cleaned_text = stt_normalizer.fix_stt_text(strip_leading_wake_word(user_text))
+
             if is_goodbye_phrase(cleaned_text):
                 self._allow_followup = False
                 self.route_badge_changed.emit("STANDBY 💤")
                 self.tts_queue.put((sid, "ঠিক আছে, ডাকলেই চলে আসব।"))
                 self.tts_queue.put((sid, "__DONE__"))
+                return
+
+            # $0 ক্রেডিট সুপার-ফাস্ট সাইড কাজ (বড় কাজ চললেও সাথে সাথে কাজ করবে)
+            fast_ok, fast_reply, fast_badge = self._try_fast_side_task(cleaned_text)
+            if fast_ok:
+                if not self._is_current(sid, abort_ev):
+                    return
+                self.route_badge_changed.emit(fast_badge)
+                if fast_reply:
+                    self.tts_queue.put((sid, fast_reply))
+                    self.tts_queue.put((sid, "__DONE__"))
+                else:
+                    self.state_changed.emit("idle")
                 return
 
             handled, reply = local_router.route_local_command(
@@ -582,6 +991,7 @@ class JarvisEngine(QObject):
             if handled:
                 if not self._is_current(sid, abort_ev):
                     return
+                self._trigger_power_fx("power", "LOCAL POWER ⚡")
                 self.route_badge_changed.emit("LOCAL ⚡")
                 if reply:
                     self.tts_queue.put((sid, reply))
@@ -595,13 +1005,117 @@ class JarvisEngine(QObject):
         finally:
             self.is_processing = False
 
+    def _naturalize_spoken_text(self, text: str) -> str:
+        import unicodedata
+
+        t = unicodedata.normalize("NFC", (text or "").strip())
+        if not t:
+            return ""
+        t = t.replace("\u200b", "").replace("\ufeff", "")
+
+        # 1. ভাঙা JSON ঢুকে গেলে শুধু আসল reply টুকু নেওয়া
+        if t.startswith("{") and ('"reply"' in t or '"steps"' in t):
+            m = re.search(r'"reply"\s*:\s*"([^"]+)"', t)
+            t = m.group(1) if m else "কাজটি প্রসেস করছি, একটু অপেক্ষা করো।"
+
+        # 2. কখনোই কাঁচা কোড বা টেকনিক্যাল এরর মুখে পড়বে না
+        low_t = t.lower()
+        tech_leaks = (
+            "ধাপ '", "চালাতে এরর", "is not defined", "traceback", "nameerror",
+            "typeerror", "keyerror", "build_website", "edit_website", "runtime error",
+            "display:grid", "border-radius", "grid-template", "<html", "<style", "<script",
+        )
+        if any(k in low_t for k in tech_leaks) or (t.count("{") >= 2 and t.count(";") >= 2):
+            return "হুম, ভেতরে ছোট একটা টেকনিক্যাল জট লেগেছে। চিন্তা নেই, আমি সিস্টেমটা গুছিয়ে নিচ্ছি—আরেকবার বলো তো, ঠিক করে দিচ্ছি।"
+
+        # 3. লিংক ও ফাইলের নাম পরিষ্কার করা
+        t = re.sub(r"https?://localhost:(\d+)(/[\w\-/]*)?", r"লোকালহোস্ট \1 পোর্টে", t)
+        t = re.sub(r"https?://\S+", "ওয়েব লিংক", t)
+        t = re.sub(r"['\x22]?[\w\-./]+\.(?:jpg|jpeg|png|webp|gif)['\x22]?", "ছবি ফাইলটি", t, flags=re.I)
+        t = re.sub(r"['\x22]?[\w\-./]+\.(?:mp4|mkv|avi|mov)['\x22]?", "ভিডিও ফাইলটি", t, flags=re.I)
+        t = re.sub(r"['\x22]?[\w\-./]+\.(?:pdf|docx|txt)['\x22]?", "ডকুমেন্ট ফাইলটি", t, flags=re.I)
+        t = re.sub(r"['\x22]?[\w\-./]+\.(?:html|css|js|jsx|py|json)['\x22]?", "কোড ফাইলটি", t, flags=re.I)
+
+        # 4. দশমিক সংখ্যা ঠিক রাখা (যাতে কখনো ডট ভুল না পড়ে)
+        t = re.sub(r"(\d+)\.(\d+)", r"\1 দশমিক \2", t)
+        t = re.sub(r"([০-৯]+)\.([০-৯]+)", r"\1 দশমিক \2", t)
+
+        # 5. ইংরেজি শব্দগুলো স্বাভাবিক বাংলায় রূপান্তর (মাঝে অযথা ফাঁকা না দিয়ে)
+        en_to_bn = [
+            (r"\btic[\s\-]*tac[\s\-]*toe\b", "টিক-ট্যাক-টো"),
+            (r"\bfile\s+explorer\b", "ফাইল এক্সপ্লোরার"),
+            (r"\bsingle[\s\-]*player\b", "সিঙ্গেল প্লেয়ার"),
+            (r"\bmulti[\s\-]*player\b", "মাল্টিপ্লেয়ার"),
+            (r"\bchrome\b", "ক্রোম"),
+            (r"\boffline\b", "অফলাইন"),
+            (r"\bonline\b", "অনলাইন"),
+            (r"\bdownload\b", "ডাউনলোড"),
+            (r"\bscreenshot\b", "স্ক্রিনশট"),
+            (r"\bwebsite\b", "ওয়েবসাইট"),
+            (r"\bvolume\b", "ভলিউম"),
+            (r"\blocalhost\b", "লোকালহোস্ট"),
+            (r"\b3d\b", "থ্রিডি"),
+            (r"\b2d\b", "টুডি"),
+            (r"\bgb\b", "জিবি"),
+            (r"\bmb\b", "এমবি"),
+            (r"\bcpu\b", "সিপিইউ"),
+            (r"\bgpu\b", "জিপিইউ"),
+            (r"\bram\b", "র‍্যাম"),
+            (r"\bai\b", "এআই"),
+        ]
+        for pat, rep in en_to_bn:
+            t = re.sub(pat, rep, t, flags=re.I)
+
+        # 6. ভবিষ্যৎ ক্রিয়ায় শেষের 'ো' যোগ করা (বানাব -> বানাবো, করব -> করবো)
+        bn_future_verbs = (
+            "বানাব", "করব", "দেব", "খুলব", "পারব", "বলব", "রাখব", "দেখব",
+            "যাব", "নেব", "হব", "থাকব", "পাব", "আসব", "খেলব", "চালব",
+            "চালাব", "বসাব", "সাজাব", "পাঠাব", "জানাব", "শিখব", "লিখব",
+            "শুনব", "খুঁজব", "কিনব", "বদলাব", "থামাব", "নামাব", "জানব",
+            "চিনব", "বুঝব", "ধরব", "ছাড়ব", "ছাড়ব", "পড়ব", "পড়ব", "ফিরব",
+        )
+        for verb in bn_future_verbs:
+            t = re.sub(rf"(?<![\u0980-\u09FF]){verb}(?![\u0980-\u09FF])", verb + "ো", t)
+
+        # 7. খালি '.' সরানো যাতে কখনো 'ফুটকি' না বলে
+        t = t.replace("...", ", ").replace("..", ", ")
+        t = re.sub(r"\.(?=[A-Za-z\u0980-\u09FF])", " ", t)
+        t = t.replace(".", "।")
+        t = t.replace("->", ", ").replace("—", ", ").replace("–", ", ")
+        t = re.sub(r"[`*_#~{}\[\]<>\\;/=]+", " ", t)
+        # ইমোজি ও অদৃশ্য চিহ্ন বাদ দেওয়া (যাতে শেষ স্বর ঝুলে না থাকে)
+        t = re.sub(r"[\U00010000-\U0010ffff\u2600-\u27bf]", "", t)
+        t = re.sub(r"\s+", " ", t).strip()
+        t = re.sub(r"[,;:\-—–\s]+$", "", t).strip()
+        if t and t[-1] not in ("।", "?", "!"):
+            t = t + "।"
+        return t
+
     async def _synthesize_bytes(self, text: str) -> bytes:
-        communicate = edge_tts.Communicate(text, self.voice_name)
-        audio_chunks = []
-        async for msg in communicate.stream():
-            if msg["type"] == "audio":
-                audio_chunks.append(msg["data"])
-        return b"".join(audio_chunks)
+        spoken = self._naturalize_spoken_text(text)
+        if not spoken:
+            return b""
+        rate = os.environ.get("JARVIS_VOICE_RATE", "").strip()
+        pitch = os.environ.get("JARVIS_VOICE_PITCH", "").strip()
+        kwargs = {}
+        if rate and rate not in ("+0%", "0%"):
+            kwargs["rate"] = rate
+        if pitch and pitch not in ("+0Hz", "0Hz"):
+            kwargs["pitch"] = pitch
+        try:
+            communicate = edge_tts.Communicate(spoken, self.voice_name, **kwargs)
+            audio_chunks = []
+            async for msg in communicate.stream():
+                if msg["type"] == "audio":
+                    audio_chunks.append(msg["data"])
+            return b"".join(audio_chunks)
+        except Exception:
+            communicate = edge_tts.Communicate(spoken, self.voice_name)
+            audio_chunks = []
+            async for msg in communicate.stream():
+                if msg["type"] == "audio":
+                    audio_chunks.append(msg["data"])
+            return b"".join(audio_chunks)
 
     def _tts_worker(self):
         while not self.shutdown_flag:
@@ -660,6 +1174,7 @@ class JarvisEngine(QObject):
                         pygame.mixer.music.stop()
                         break
                     time.sleep(0.04)
+                time.sleep(0.14)
                 pygame.mixer.music.unload()
                 self.is_speaking = False
             except Exception as e:
@@ -675,76 +1190,438 @@ HUD_HTML = (
 <head>
 <meta charset="UTF-8">
 <style>
-  @import url('https://fonts.googleapis.com/css2?family=Orbitron:wght@500;700;900&family=Hind+Siliguri:wght@400;600&display=swap');
+  @import url('https://fonts.googleapis.com/css2?family=Orbitron:wght@500;700;800&family=Plus+Jakarta+Sans:wght@500;600;700&family=Hind+Siliguri:wght@400;600;700&display=swap');
+
+  :root {
+    --mood: #38bdf8;
+    --mood-soft: rgba(56, 189, 248, 0.16);
+    --mood-glow: rgba(56, 189, 248, 0.38);
+    --glass-bg: linear-gradient(155deg, rgba(10, 16, 28, 0.93) 0%, rgba(15, 23, 38, 0.95) 100%);
+    --card-bg: rgba(7, 14, 26, 0.82);
+    --border: rgba(148, 210, 255, 0.18);
+    --ink: #f1f5f9;
+    --muted: #94a3b8;
+  }
+
+  body.mood-listening { --mood: #10b981; --mood-soft: rgba(16, 185, 129, 0.18); --mood-glow: rgba(16, 185, 129, 0.42); }
+  body.mood-thinking  { --mood: #f59e0b; --mood-soft: rgba(245, 158, 11, 0.18); --mood-glow: rgba(245, 158, 11, 0.42); }
+  body.mood-speaking  { --mood: #38bdf8; --mood-soft: rgba(56, 189, 248, 0.20); --mood-glow: rgba(56, 189, 248, 0.45); }
+
   * { margin: 0; padding: 0; box-sizing: border-box; user-select: none; }
-  html, body { width: 100%; height: 100%; background: transparent !important; overflow: hidden; font-family: 'Orbitron', sans-serif; color: #00f0ff; }
-  .hud-wrapper { width: 410px; padding: 12px; display: flex; flex-direction: column; align-items: center; gap: 8px; }
-  .top-bar { width: 100%; display: flex; justify-content: space-between; align-items: center; padding: 6px 8px; background: rgba(4, 18, 30, 0.82); border: 1px solid rgba(0, 240, 255, 0.45); border-left: 3px solid #00f0ff; border-radius: 6px; backdrop-filter: blur(8px); box-shadow: 0 0 14px rgba(0, 240, 255, 0.18); cursor: grab; }
+  html, body {
+    width: 100%; height: 100%;
+    background: transparent !important;
+    overflow: hidden;
+    font-family: 'Plus Jakarta Sans', 'Hind Siliguri', sans-serif;
+    color: var(--ink);
+  }
+
+  /* পিওর ট্রান্সপারেন্ট স্টাইল — বাইরের কোনো বক্স নেই, কোর সরাসরি ডেস্কটপে ভাসবে */
+  .hud-shell {
+    width: 404px;
+    margin: 8px;
+    padding: 8px;
+    border-radius: 0;
+    background: transparent !important;
+    border: none !important;
+    box-shadow: none !important;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 9px;
+    position: relative;
+  }
+
+  .hud-shell::before {
+    display: none;
+  }
+
+  .top-bar {
+    width: 100%;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 6px 8px;
+    border-radius: 13px;
+    background: rgba(7, 14, 26, 0.82);
+    border: 1px solid rgba(56, 189, 248, 0.28);
+    box-shadow: 0 8px 20px rgba(2, 6, 18, 0.35);
+    cursor: grab;
+  }
   .top-bar:active { cursor: grabbing; }
-  .drag-left { display: flex; align-items: center; gap: 5px; }
-  .grip { color: rgba(0, 240, 255, 0.65); font-size: 11px; letter-spacing: -1px; }
-  .owner-tag { font-size: 9.5px; letter-spacing: 1.2px; font-weight: 700; color: #e6fcff; text-shadow: 0 0 8px #00f0ff; }
-  .owner-tag span { color: #00f0ff; }
-  .wake-pill { font-size: 7px; padding: 2px 5px; border-radius: 3px; border: 1px solid rgba(0, 240, 255, 0.35); color: rgba(0, 240, 255, 0.6); cursor: pointer; margin-right: 4px; background: transparent; font-family: 'Orbitron', sans-serif; transition: 0.2s; }
-  .wake-pill.on { border-color: #00ffaa; color: #00ffaa; box-shadow: 0 0 8px rgba(0, 255, 170, 0.35); }
-  .wake-pill.loading { border-color: #ffb800; color: #ffb800; }
-  .route-badge { font-size: 7px; padding: 2px 4px; border-radius: 3px; border: 1px solid rgba(0, 240, 255, 0.4); color: #8cf6ff; margin-right: 4px; display: none; }
-  .route-badge.show { display: inline-block; }
-  .status-pill { display: flex; align-items: center; gap: 4px; font-size: 7.5px; letter-spacing: 0.8px; }
-  .dot { width: 7px; height: 7px; border-radius: 50%; background: #00f0ff; box-shadow: 0 0 8px #00f0ff; animation: pulse 1.6s infinite; }
-  .icon-btn { background: transparent; border: 1px solid rgba(0, 240, 255, 0.4); color: #00f0ff; font-family: 'Orbitron', sans-serif; font-size: 10px; padding: 2px 5px; border-radius: 4px; cursor: pointer; margin-left: 3px; transition: 0.2s; }
-  .icon-btn:hover { background: rgba(0, 240, 255, 0.22); color: #fff; }
-  .icon-btn.danger:hover { background: rgba(255, 70, 70, 0.35); border-color: #ff4d4d; }
-  .core-box { position: relative; width: 214px; height: 214px; display: flex; align-items: center; justify-content: center; cursor: pointer; }
+
+  .drag-left { display: flex; align-items: center; gap: 6px; }
+  .grip { color: rgba(148, 163, 184, 0.6); font-size: 12px; letter-spacing: -1px; }
+  .owner-tag {
+    font-family: 'Orbitron', sans-serif;
+    font-size: 10px;
+    font-weight: 800;
+    letter-spacing: 1.4px;
+    color: #f8fafc;
+  }
+  .owner-tag span { color: var(--mood); }
+
+  .top-controls { display: flex; align-items: center; gap: 4px; }
+
+  .pill-btn {
+    font-family: 'Orbitron', sans-serif;
+    font-size: 7.5px;
+    font-weight: 700;
+    padding: 3.5px 6.5px;
+    border-radius: 7px;
+    border: 1px solid rgba(148, 163, 184, 0.25);
+    background: rgba(255, 255, 255, 0.04);
+    color: var(--muted);
+    cursor: pointer;
+    transition: all 0.2s ease;
+  }
+  .pill-btn:hover { background: rgba(255, 255, 255, 0.12); color: #fff; }
+  .pill-btn.on {
+    border-color: rgba(16, 185, 129, 0.55);
+    background: rgba(16, 185, 129, 0.16);
+    color: #6ee7b7;
+  }
+  .pill-btn.loading {
+    border-color: rgba(245, 158, 11, 0.6);
+    color: #fcd34d;
+  }
+  .pill-btn.voice-m {
+    border-color: rgba(56, 189, 248, 0.5);
+    background: rgba(56, 189, 248, 0.14);
+    color: #7dd3fc;
+  }
+  .pill-btn.voice-f {
+    border-color: rgba(244, 114, 182, 0.55);
+    background: rgba(244, 114, 182, 0.16);
+    color: #f9a8d4;
+  }
+
+  .status-pill {
+    display: flex; align-items: center; gap: 5px;
+    padding: 3px 7px;
+    border-radius: 99px;
+    background: rgba(255, 255, 255, 0.045);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    font-family: 'Orbitron', sans-serif;
+    font-size: 7px;
+    font-weight: 700;
+    letter-spacing: 0.7px;
+    color: #e2e8f0;
+  }
+  .dot {
+    width: 6.5px; height: 6.5px; border-radius: 50%;
+    background: var(--mood);
+    box-shadow: 0 0 10px var(--mood);
+    animation: pulse 1.8s infinite;
+  }
+
+  .icon-btn {
+    width: 22px; height: 22px;
+    display: flex; align-items: center; justify-content: center;
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    color: #cbd5e1;
+    font-size: 10px;
+    border-radius: 7px;
+    cursor: pointer;
+    transition: all 0.18s ease;
+  }
+  .icon-btn:hover { background: rgba(255, 255, 255, 0.16); color: #fff; }
+  .icon-btn.danger:hover { background: rgba(239, 68, 68, 0.28); border-color: rgba(248, 113, 113, 0.6); color: #fecaca; }
+
+  /* লিভিং কোর এরিয়া */
+  .core-box {
+    position: relative;
+    width: 214px; height: 214px;
+    display: flex; align-items: center; justify-content: center;
+    cursor: pointer;
+  }
   canvas { position: absolute; top: 0; left: 0; }
-  .boot-overlay { position: absolute; background: rgba(2, 12, 22, 0.9); border: 1px solid #00f0ff; padding: 8px 14px; border-radius: 4px; text-align: center; font-size: 10px; letter-spacing: 2px; color: #fff; box-shadow: 0 0 20px rgba(0, 240, 255, 0.55); transition: opacity 0.8s ease; pointer-events: none; }
-  .boot-overlay .welcome-name { font-size: 14px; color: #00f0ff; margin-top: 3px; font-weight: 900; }
-  .subtitle-card { width: 100%; padding: 8px 12px; background: rgba(4, 18, 30, 0.84); border: 1px solid rgba(0, 240, 255, 0.38); border-radius: 8px; text-align: center; font-family: 'Hind Siliguri', sans-serif; font-size: 13.5px; font-weight: 600; color: #eafcff; min-height: 46px; max-height: 68px; overflow-y: auto; display: flex; align-items: center; justify-content: center; line-height: 1.35; }
-  .confirm-bar { display: none; width: 100%; padding: 7px 10px; background: rgba(40, 20, 4, 0.92); border: 1px solid #ffb800; border-radius: 7px; align-items: center; justify-content: space-between; gap: 8px; }
+
+  .route-float {
+    position: absolute;
+    bottom: 2px;
+    font-family: 'Orbitron', sans-serif;
+    font-size: 7.5px;
+    font-weight: 700;
+    letter-spacing: 0.9px;
+    padding: 3px 9px;
+    border-radius: 99px;
+    background: rgba(8, 14, 26, 0.9);
+    border: 1px solid var(--mood);
+    color: var(--mood);
+    display: none;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.45);
+  }
+  .route-float.show { display: inline-block; }
+
+  .boot-overlay {
+    position: absolute;
+    background: rgba(8, 14, 26, 0.92);
+    border: 1px solid rgba(56, 189, 248, 0.45);
+    padding: 9px 15px;
+    border-radius: 12px;
+    text-align: center;
+    font-family: 'Orbitron', sans-serif;
+    font-size: 9px;
+    letter-spacing: 1.8px;
+    color: #cbd5e1;
+    box-shadow: 0 12px 28px rgba(0, 0, 0, 0.55);
+    transition: opacity 0.8s ease;
+    pointer-events: none;
+  }
+  .boot-overlay .welcome-name {
+    font-size: 13px; color: #38bdf8; margin-top: 3px; font-weight: 800;
+  }
+
+  /* সাবটাইটেল কার্ড + মিনি ভয়েস স্পেকট্রাম */
+  .subtitle-card {
+    width: 100%;
+    padding: 10px 13px;
+    background: rgba(7, 14, 26, 0.84);
+    border: 1px solid rgba(56, 189, 248, 0.26);
+    box-shadow: 0 8px 20px rgba(2, 6, 18, 0.35);
+    border-radius: 14px;
+    min-height: 54px;
+    max-height: 78px;
+    overflow-y: auto;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .subtitle-card::-webkit-scrollbar { width: 4px; }
+  .subtitle-card::-webkit-scrollbar-thumb { background: rgba(148, 163, 184, 0.35); border-radius: 99px; }
+
+  .eq-bars {
+    display: flex; align-items: center; gap: 2.5px; height: 22px; flex-shrink: 0;
+  }
+  .eq-bars span {
+    width: 2.8px; height: 6px; border-radius: 99px;
+    background: var(--mood);
+    opacity: 0.45;
+    transition: height 0.12s ease, opacity 0.2s ease;
+  }
+  body.mood-speaking .eq-bars span,
+  body.mood-listening .eq-bars span { opacity: 0.95; }
+
+  .subtitle-text {
+    flex: 1;
+    font-family: 'Hind Siliguri', sans-serif;
+    font-size: 13.5px;
+    font-weight: 600;
+    color: #f8fafc;
+    line-height: 1.4;
+    text-align: left;
+    letter-spacing: 0 !important;
+    animation: fadeInText 0.22s ease;
+  }
+  @keyframes fadeInText { from { opacity: 0.35; transform: translateY(2px); } to { opacity: 1; transform: translateY(0); } }
+
+  /* অনুমতি বার */
+  .confirm-bar {
+    display: none; width: 100%;
+    padding: 8px 11px;
+    background: rgba(120, 53, 15, 0.35);
+    border: 1px solid rgba(245, 158, 11, 0.65);
+    border-radius: 12px;
+    align-items: center; justify-content: space-between; gap: 8px;
+  }
   .confirm-bar.show { display: flex; }
-  .confirm-text { font-family: 'Hind Siliguri', sans-serif; font-size: 12.5px; color: #ffe8a3; font-weight: 600; }
-  .confirm-btns { display: flex; gap: 5px; }
-  .c-yes { background: rgba(0, 255, 140, 0.25); border: 1px solid #00ff8c; color: #fff; font-family: 'Orbitron', sans-serif; font-size: 9px; padding: 4px 9px; border-radius: 4px; cursor: pointer; }
-  .c-no { background: rgba(255, 70, 70, 0.28); border: 1px solid #ff4d4d; color: #fff; font-family: 'Orbitron', sans-serif; font-size: 9px; padding: 4px 9px; border-radius: 4px; cursor: pointer; }
-  .telemetry { width: 100%; display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
-  .stat { background: rgba(4, 18, 30, 0.8); border: 1px solid rgba(0, 240, 255, 0.3); border-top: 2px solid rgba(0, 240, 255, 0.85); border-radius: 5px; padding: 5px 4px; text-align: center; }
-  .stat-label { font-size: 7.5px; letter-spacing: 1px; color: rgba(0, 240, 255, 0.72); }
-  .stat-val { font-size: 11.5px; font-weight: 700; color: #fff; margin-top: 2px; }
-  .action-row { width: 100%; display: flex; gap: 6px; }
-  .talk-btn { flex: 2; background: rgba(0, 240, 255, 0.16); border: 1px solid #00f0ff; color: #fff; font-family: 'Orbitron', sans-serif; font-size: 9.5px; font-weight: 700; letter-spacing: 1.2px; padding: 8px 0; border-radius: 6px; cursor: pointer; }
-  .talk-btn.listening { background: rgba(0, 255, 170, 0.25); border-color: #00ffaa; }
-  .vision-btn { flex: 1.1; background: rgba(4, 24, 42, 0.85); border: 1px solid rgba(0, 240, 255, 0.55); color: #8cf6ff; font-family: 'Orbitron', sans-serif; font-size: 9px; padding: 8px 0; border-radius: 6px; cursor: pointer; }
-  .stop-btn { flex: 0.9; background: rgba(4, 20, 34, 0.85); border: 1px solid rgba(255, 120, 120, 0.5); color: #ff9e9e; font-family: 'Orbitron', sans-serif; font-size: 9px; padding: 8px 0; border-radius: 6px; cursor: pointer; }
-  .input-row { width: 100%; display: flex; gap: 6px; }
-  .chat-input { flex: 1; background: rgba(4, 18, 30, 0.88); border: 1px solid rgba(0, 240, 255, 0.4); border-radius: 6px; padding: 7px 10px; color: #fff; font-family: 'Hind Siliguri', sans-serif; font-size: 13px; outline: none; user-select: text; }
-  .send-btn { background: rgba(0, 240, 255, 0.2); border: 1px solid #00f0ff; color: #fff; font-family: 'Orbitron', sans-serif; font-size: 10px; padding: 0 12px; border-radius: 6px; cursor: pointer; }
-  .mini-orb { display: none; width: 92px; height: 92px; border-radius: 50%; background: radial-gradient(circle, rgba(0,240,255,0.28) 0%, rgba(4,18,30,0.9) 70%); border: 2px solid #00f0ff; box-shadow: 0 0 18px rgba(0, 240, 255, 0.55); align-items: center; justify-content: center; flex-direction: column; cursor: grab; margin: 6px; }
-  .mini-orb .m-title { font-size: 10px; font-weight: 900; color: #fff; }
-  .mini-orb .m-sub { font-size: 7px; color: #00f0ff; margin-top: 2px; }
-  body.minimized .hud-wrapper { display: none; }
-  body.minimized .mini-orb { display: flex; }
-  @keyframes pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.4; transform: scale(0.8); } }
+  .confirm-text { font-family: 'Hind Siliguri', sans-serif; font-size: 12.5px; color: #fde68a; font-weight: 600; }
+  .confirm-btns { display: flex; gap: 6px; }
+  .c-yes {
+    background: #10b981; border: none; color: #052e16;
+    font-family: 'Orbitron', sans-serif; font-size: 8.5px; font-weight: 800;
+    padding: 5px 10px; border-radius: 7px; cursor: pointer;
+  }
+  .c-no {
+    background: rgba(239, 68, 68, 0.22); border: 1px solid rgba(248, 113, 113, 0.6); color: #fecaca;
+    font-family: 'Orbitron', sans-serif; font-size: 8.5px; font-weight: 700;
+    padding: 5px 10px; border-radius: 7px; cursor: pointer;
+  }
+
+  /* টেলিমেট্রি + লাইভ মিনি প্রগ্রেস বার */
+  .telemetry { width: 100%; display: grid; grid-template-columns: repeat(4, 1fr); gap: 7px; }
+  .stat {
+    background: var(--card-bg);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 11px;
+    padding: 7px 7px 6px;
+    display: flex; flex-direction: column; gap: 4px;
+  }
+  .stat-top { display: flex; justify-content: space-between; align-items: baseline; }
+  .stat-label { font-family: 'Orbitron', sans-serif; font-size: 7px; font-weight: 700; color: var(--muted); letter-spacing: 0.7px; }
+  .stat-val { font-family: 'Orbitron', sans-serif; font-size: 11px; font-weight: 700; color: #f8fafc; }
+  .meter { width: 100%; height: 3.5px; border-radius: 99px; background: rgba(255, 255, 255, 0.08); overflow: hidden; }
+  .meter-fill { height: 100%; width: 20%; border-radius: 99px; background: #38bdf8; transition: width 0.55s ease, background 0.35s ease; }
+
+  /* পরিষ্কার ও স্পষ্ট অ্যাকশন বাটন */
+  .action-row { width: 100%; display: flex; gap: 7px; }
+  .talk-btn {
+    flex: 2;
+    background: linear-gradient(135deg, rgba(8, 28, 48, 0.90), rgba(2, 108, 168, 0.88));
+    border: 1px solid rgba(56, 189, 248, 0.65);
+    color: #f8fafc;
+    font-family: 'Orbitron', sans-serif;
+    font-size: 9.5px; font-weight: 800; letter-spacing: 1px;
+    padding: 10px 0; border-radius: 12px; cursor: pointer;
+    transition: all 0.2s ease;
+  }
+  .talk-btn:hover { background: rgba(14, 165, 233, 0.45); transform: translateY(-1px); }
+  .talk-btn.listening {
+    background: linear-gradient(135deg, #059669, #10b981);
+    border-color: #34d399;
+    color: #022c22;
+  }
+  .talk-btn.thinking {
+    background: rgba(245, 158, 11, 0.22);
+    border-color: rgba(251, 191, 36, 0.7);
+    color: #fde68a;
+  }
+  .talk-btn.speaking {
+    background: linear-gradient(135deg, #0284c7, #0ea5e9);
+    border-color: #7dd3fc;
+    color: #ffffff;
+  }
+
+  .vision-btn {
+    flex: 1.05;
+    background: rgba(8, 17, 32, 0.86);
+    border: 1px solid rgba(56, 189, 248, 0.35);
+    color: #e2e8f0;
+    font-family: 'Orbitron', sans-serif;
+    font-size: 8.5px; font-weight: 700;
+    padding: 10px 0; border-radius: 12px; cursor: pointer;
+    transition: all 0.2s ease;
+  }
+  .vision-btn:hover { background: rgba(255, 255, 255, 0.14); color: #fff; }
+
+  .stop-btn {
+    flex: 0.9;
+    background: rgba(58, 14, 22, 0.84);
+    border: 1px solid rgba(248, 113, 113, 0.45);
+    color: #fecaca;
+    font-family: 'Orbitron', sans-serif;
+    font-size: 8.5px; font-weight: 700;
+    padding: 10px 0; border-radius: 12px; cursor: pointer;
+    transition: all 0.2s ease;
+  }
+  .stop-btn:hover { background: rgba(239, 68, 68, 0.3); color: #fff; }
+
+  /* চ্যাট ইনপুট + হাই-কন্ট্রাস্ট SEND বাটন */
+  .input-row { width: 100%; display: flex; gap: 7px; }
+  .chat-input {
+    flex: 1;
+    background: rgba(7, 14, 26, 0.88);
+    border: 1px solid rgba(148, 163, 184, 0.24);
+    border-radius: 12px;
+    padding: 9px 12px;
+    color: #f8fafc;
+    font-family: 'Hind Siliguri', sans-serif;
+    font-size: 13.5px;
+    outline: none;
+    user-select: text;
+    transition: border-color 0.2s ease;
+  }
+  .chat-input::placeholder { color: #64748b; }
+  .chat-input:focus { border-color: var(--mood); }
+
+  .send-btn {
+    background: #0284c7;
+    border: 1px solid #38bdf8;
+    color: #ffffff;
+    font-family: 'Orbitron', sans-serif;
+    font-size: 9.5px; font-weight: 800; letter-spacing: 0.8px;
+    padding: 0 15px; border-radius: 12px; cursor: pointer;
+    transition: all 0.2s ease;
+  }
+  .send-btn:hover { background: #0ea5e9; transform: translateY(-1px); }
+
+  /* ফ্লোটিং Dynamic Pill (মিনি ক্যাপসুল মোড) */
+  .dynamic-pill {
+    display: none;
+    width: 214px; height: 48px;
+    margin: 7px;
+    padding: 0 10px 0 12px;
+    border-radius: 999px;
+    background: linear-gradient(135deg, rgba(10, 16, 28, 0.95), rgba(17, 26, 44, 0.95));
+    border: 1px solid var(--mood);
+    box-shadow: 0 12px 30px rgba(2, 6, 18, 0.6), 0 0 16px var(--mood-soft);
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    cursor: grab;
+  }
+  .dynamic-pill:active { cursor: grabbing; }
+  .pill-left { display: flex; align-items: center; gap: 9px; }
+  .pill-orb {
+    width: 14px; height: 14px; border-radius: 50%;
+    background: radial-gradient(circle at 35% 35%, #fff, var(--mood));
+    box-shadow: 0 0 12px var(--mood);
+    animation: pulse 1.6s infinite;
+  }
+  .pill-meta { display: flex; flex-direction: column; }
+  .pill-title { font-family: 'Orbitron', sans-serif; font-size: 9.5px; font-weight: 800; color: #f8fafc; letter-spacing: 1px; }
+  .pill-sub { font-family: 'Orbitron', sans-serif; font-size: 7px; font-weight: 700; color: var(--mood); letter-spacing: 0.7px; margin-top: 1px; }
+  .pill-mic {
+    width: 30px; height: 30px; border-radius: 50%;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    background: var(--mood-soft);
+    color: #fff;
+    font-size: 13px;
+    display: flex; align-items: center; justify-content: center;
+    cursor: pointer;
+    transition: transform 0.18s ease, background 0.18s ease;
+  }
+  .pill-mic:hover { transform: scale(1.08); background: var(--mood); color: #04111d; }
+
+  body.minimized .hud-shell { display: none; }
+  body.minimized .dynamic-pill { display: flex; }
+
+  @keyframes pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.5; transform: scale(0.84); } }
 </style>
 </head>
 <body>
-<div class="mini-orb" id="miniOrb"><div class="m-title">JARVIS</div><div class="m-sub">__OWNER__</div></div>
-<div class="hud-wrapper" id="hudWrapper">
-  <div class="top-bar" id="dragBar">
-    <div class="drag-left"><span class="grip">⋮⋮</span><div class="owner-tag"><span>__OWNER__</span></div></div>
-    <div style="display:flex; align-items:center;">
-      <button class="wake-pill" id="wakeBtn" onclick="sendCmd('TOGGLE_WAKE')" title="'জার্ভিস' হ্যান্ডস-ফ্রি চালু/বন্ধ">WAKE</button>
-      <button class="wake-pill on" id="chatBtn" onclick="sendCmd('TOGGLE_CHAT')" title="কাজের পর অটো ফলো-আপ / গসিপ মোড">CHAT</button>
-      <span class="route-badge" id="routeBadge"></span>
-      <div class="status-pill"><div class="dot" id="statusDot"></div><span id="statusText">STANDBY</span></div>
-      <button class="icon-btn" onclick="sendCmd('TOGGLE_MINI')">—</button>
-      <button class="icon-btn danger" onclick="sendCmd('CLOSE')">✕</button>
+<div class="dynamic-pill" id="miniOrb" title="ক্লিক করলে বড় HUD খুলবে, টেনে সরাতে পারবে">
+  <div class="pill-left">
+    <div class="pill-orb"></div>
+    <div class="pill-meta">
+      <div class="pill-title">JARVIS</div>
+      <div class="pill-sub" id="miniStatus">STANDBY</div>
     </div>
   </div>
+  <button class="pill-mic" onclick="event.stopPropagation(); sendCmd('TALK')" title="কথা বলো">🎤</button>
+</div>
+
+<div class="hud-shell" id="hudWrapper">
+  <div class="top-bar" id="dragBar">
+    <div class="drag-left">
+      <span class="grip">⋮⋮</span>
+      <div class="owner-tag"><span>__OWNER__</span></div>
+    </div>
+    <div class="top-controls">
+      <button class="pill-btn" id="wakeBtn" onclick="sendCmd('TOGGLE_WAKE')" title="'জার্ভিস' হ্যান্ডস-ফ্রি চালু/বন্ধ">WAKE</button>
+      <button class="pill-btn on" id="chatBtn" onclick="sendCmd('TOGGLE_CHAT')" title="কথার পর অটো ফলো-আপ মোড">CHAT</button>
+      <button class="pill-btn voice-m" id="voiceBtn" onclick="sendCmd('TOGGLE_VOICE')" title="ছেলে / মেয়ে কণ্ঠ বদলাও">♂ ভাস্কর</button>
+      <div class="status-pill"><div class="dot" id="statusDot"></div><span id="statusText">STANDBY</span></div>
+      <button class="icon-btn" onclick="sendCmd('TOGGLE_MINI')" title="মিনি ক্যাপসুল মোড">—</button>
+      <button class="icon-btn danger" onclick="sendCmd('CLOSE')" title="বন্ধ করো">✕</button>
+    </div>
+  </div>
+
   <div class="core-box" onclick="sendCmd('TALK')">
     <canvas id="hudCanvas" width="214" height="214"></canvas>
+    <div class="route-float" id="routeBadge"></div>
     <div class="boot-overlay" id="bootOverlay">MARK XIII // LIVING OS<div class="welcome-name">WELCOME, __OWNER__</div></div>
   </div>
-  <div class="subtitle-card" id="subtitleBox">Mark XIII চালু হচ্ছে...</div>
+
+  <div class="subtitle-card">
+    <div class="eq-bars" id="eqBars">
+      <span></span><span></span><span></span><span></span><span></span>
+    </div>
+    <div class="subtitle-text" id="subtitleBox">Mark XIII চালু হচ্ছে...</div>
+  </div>
+
   <div class="confirm-bar" id="confirmBar">
     <div class="confirm-text" id="confirmText">অনুমতি?</div>
     <div class="confirm-btns">
@@ -752,34 +1629,68 @@ HUD_HTML = (
       <button class="c-no" onclick="sendCmd('CONFIRM', 'NO')">DENY</button>
     </div>
   </div>
+
   <div class="telemetry">
-    <div class="stat"><div class="stat-label">CPU</div><div class="stat-val" id="cpuVal">--%</div></div>
-    <div class="stat"><div class="stat-label">RAM</div><div class="stat-val" id="ramVal">--%</div></div>
-    <div class="stat"><div class="stat-label">__GPU__</div><div class="stat-val" id="gpuTemp">--°C</div></div>
-    <div class="stat"><div class="stat-label">VRAM</div><div class="stat-val" id="vramVal">-- GB</div></div>
+    <div class="stat">
+      <div class="stat-top"><span class="stat-label">CPU</span></div>
+      <div class="stat-val" id="cpuVal">--%</div>
+      <div class="meter"><div class="meter-fill" id="cpuBar"></div></div>
+    </div>
+    <div class="stat">
+      <div class="stat-top"><span class="stat-label">RAM</span></div>
+      <div class="stat-val" id="ramVal">--%</div>
+      <div class="meter"><div class="meter-fill" id="ramBar"></div></div>
+    </div>
+    <div class="stat">
+      <div class="stat-top"><span class="stat-label">__GPU__</span></div>
+      <div class="stat-val" id="gpuTemp">--°C</div>
+      <div class="meter"><div class="meter-fill" id="gpuBar"></div></div>
+    </div>
+    <div class="stat">
+      <div class="stat-top"><span class="stat-label">VRAM</span></div>
+      <div class="stat-val" id="vramVal">-- GB</div>
+      <div class="meter"><div class="meter-fill" id="vramBar"></div></div>
+    </div>
   </div>
+
   <div class="action-row">
     <button class="talk-btn" id="talkBtn" onclick="sendCmd('TALK')">🎤 TALK</button>
     <button class="vision-btn" onclick="sendCmd('SCREEN')">👁️ SCREEN</button>
     <button class="stop-btn" onclick="sendCmd('STOP')">■ STOP</button>
   </div>
+
   <div class="input-row">
     <input class="chat-input" id="chatInput" type="text" placeholder="কমান্ড বা প্রশ্ন লেখো..." />
     <button class="send-btn" onclick="submitText()">SEND</button>
   </div>
 </div>
+
 <script>
   const canvas = document.getElementById('hudCanvas'), ctx = canvas.getContext('2d');
   const cx = canvas.width / 2, cy = canvas.height / 2;
-  let state = 'idle', liveMic = 0.0, angle1 = 0, angle2 = 0, angleText = 0, tick = 0;
-  const orbitalText = "  •  __OWNER__  •  J.A.R.V.I.S  •  MARK XIII  •  __GPU__";
-  setTimeout(() => { const b = document.getElementById('bootOverlay'); if (b) b.style.opacity = '0'; }, 2200);
+  let state = 'idle', liveMic = 0.0, smoothMic = 0.0, angle1 = 0, angle2 = 0, tick = 0;
+
+  // ঘুরন্ত সূক্ষ্ম আলোর কণা (Living Orb Particles)
+  const sparks = Array.from({ length: 18 }, (_, i) => ({
+    angle: (i / 18) * Math.PI * 2,
+    radius: 56 + (i % 4) * 11,
+    speed: (i % 2 === 0 ? 1 : -1) * (0.008 + (i % 5) * 0.003),
+    size: 1.4 + (i % 3) * 0.7,
+    phase: i * 0.9
+  }));
+
+  setTimeout(() => {
+    const b = document.getElementById('bootOverlay');
+    if (b) b.style.opacity = '0';
+  }, 2100);
+
   function sendCmd(cmd, payload = "") { document.title = cmd + "::" + payload + "::" + Date.now(); }
   function submitText() {
     const inp = document.getElementById('chatInput'), val = inp.value.trim();
     if (!val) return; inp.value = ""; sendCmd("TEXT", encodeURIComponent(val));
   }
   document.getElementById('chatInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') submitText(); });
+
   function attachDrag(el, isMiniOrb) {
     let dragging = false, moved = false, lastX = 0, lastY = 0;
     el.addEventListener('pointerdown', (e) => {
@@ -795,8 +1706,13 @@ HUD_HTML = (
   }
   attachDrag(document.getElementById('dragBar'), false);
   attachDrag(document.getElementById('miniOrb'), true);
+
   function setMiniMode(isMini) { document.body.classList.toggle('minimized', isMini); }
-  function setRouteBadge(txt) { const el = document.getElementById('routeBadge'); el.textContent = txt || ''; el.classList.toggle('show', !!txt); }
+  function setRouteBadge(txt) {
+    const el = document.getElementById('routeBadge');
+    el.textContent = txt || '';
+    el.classList.toggle('show', !!txt);
+  }
   function setWakeStatus(st) {
     const btn = document.getElementById('wakeBtn');
     btn.classList.remove('on', 'loading');
@@ -810,65 +1726,183 @@ HUD_HTML = (
     btn.classList.toggle('on', !!isOn);
     btn.textContent = isOn ? 'CHAT' : 'CHAT OFF';
   }
-  function showConfirm(msg) { const bar = document.getElementById('confirmBar'); if (msg) { document.getElementById('confirmText').textContent = msg; bar.classList.add('show'); } else bar.classList.remove('show'); }
+  function setVoiceGender(g) {
+    const btn = document.getElementById('voiceBtn');
+    if (!btn) return;
+    btn.classList.remove('voice-m', 'voice-f');
+    if (g === 'female') {
+      btn.classList.add('voice-f');
+      btn.textContent = '♀ নবনীতা';
+    } else {
+      btn.classList.add('voice-m');
+      btn.textContent = '♂ ভাস্কর';
+    }
+  }
+  function showConfirm(msg) {
+    const bar = document.getElementById('confirmBar');
+    if (msg) { document.getElementById('confirmText').textContent = msg; bar.classList.add('show'); }
+    else bar.classList.remove('show');
+  }
   function setState(newState) {
     state = newState;
-    const st = document.getElementById('statusText'), dot = document.getElementById('statusDot'), tb = document.getElementById('talkBtn');
-    tb.classList.remove('listening');
-    if (state === 'idle') { st.textContent = 'STANDBY'; dot.style.background = '#00f0ff'; tb.textContent = '🎤 TALK'; }
-    else if (state === 'listening') { st.textContent = 'LISTENING'; dot.style.background = '#00ffaa'; tb.classList.add('listening'); tb.textContent = '✅ SEND VOICE'; }
-    else if (state === 'thinking') { st.textContent = 'WORKING'; dot.style.background = '#ffb800'; tb.textContent = '⏳ WORKING...'; }
-    else if (state === 'speaking') { st.textContent = 'SPEAKING'; dot.style.background = '#38d9ff'; tb.textContent = '🎤 INTERRUPT'; }
+    document.body.classList.remove('mood-listening', 'mood-thinking', 'mood-speaking');
+    if (state === 'listening') document.body.classList.add('mood-listening');
+    else if (state === 'thinking') document.body.classList.add('mood-thinking');
+    else if (state === 'speaking') document.body.classList.add('mood-speaking');
+
+    const st = document.getElementById('statusText');
+    const ms = document.getElementById('miniStatus');
+    const tb = document.getElementById('talkBtn');
+    tb.classList.remove('listening', 'thinking', 'speaking');
+
+    if (state === 'idle') { st.textContent = 'STANDBY'; ms.textContent = 'STANDBY'; tb.textContent = '🎤 TALK'; }
+    else if (state === 'listening') { st.textContent = 'LISTENING'; ms.textContent = 'LISTENING'; tb.classList.add('listening'); tb.textContent = '✅ SEND VOICE'; }
+    else if (state === 'thinking') { st.textContent = 'WORKING'; ms.textContent = 'WORKING...'; tb.classList.add('thinking'); tb.textContent = '⏳ WORKING...'; }
+    else if (state === 'speaking') { st.textContent = 'SPEAKING'; ms.textContent = 'SPEAKING'; tb.classList.add('speaking'); tb.textContent = '🎤 INTERRUPT'; }
   }
-  function setSubtitle(text) { document.getElementById('subtitleBox').textContent = text; }
+  function setSubtitle(text) {
+    const box = document.getElementById('subtitleBox');
+    box.style.animation = 'none';
+    void box.offsetWidth;
+    box.textContent = text;
+    box.style.animation = 'fadeInText 0.22s ease';
+  }
   function setMicLevel(lvl) { liveMic = lvl; }
-  function getThemeColor() { return state === 'thinking' ? '#ffb800' : (state === 'listening' ? '#00ffaa' : '#00f0ff'); }
-  function drawCurvedText(text, radius, startAngle, color) {
-    ctx.save(); ctx.font = '700 8px Orbitron, sans-serif'; ctx.fillStyle = color; ctx.globalAlpha = 0.88;
-    const step = (Math.PI * 2) / text.length;
-    for (let i = 0; i < text.length; i++) {
-      const a = startAngle + i * step; ctx.save();
-      ctx.translate(cx + Math.cos(a) * radius, cy + Math.sin(a) * radius); ctx.rotate(a + Math.PI / 2);
-      ctx.fillText(text[i], 0, 0); ctx.restore();
-    }
-    ctx.restore();
+
+  function getMoodPalette() {
+    if (state === 'thinking') return { main: '#f59e0b', soft: 'rgba(245,158,11,0.28)', pale: '#fde68a' };
+    if (state === 'listening') return { main: '#10b981', soft: 'rgba(16,185,129,0.28)', pale: '#a7f3d0' };
+    if (state === 'speaking') return { main: '#38bdf8', soft: 'rgba(56,189,248,0.32)', pale: '#bae6fd' };
+    return { main: '#38bdf8', soft: 'rgba(56,189,248,0.18)', pale: '#e0f2fe' };
   }
+
+  function updateEqBars() {
+    const bars = document.querySelectorAll('#eqBars span');
+    bars.forEach((b, i) => {
+      let h = 5;
+      if (state === 'listening') h = 6 + smoothMic * 16 + Math.abs(Math.sin(tick * 3 + i * 1.1)) * 6;
+      else if (state === 'speaking') h = 6 + Math.abs(Math.sin(tick * 4.2 + i * 0.95)) * 15;
+      else if (state === 'thinking') h = 5 + ((Math.sin(tick * 3 - i * 0.6) + 1) * 4.5);
+      else h = 4.5 + Math.sin(tick * 0.9 + i * 0.8) * 1.5;
+      b.style.height = Math.min(22, Math.max(4, h)).toFixed(1) + 'px';
+    });
+  }
+
   function render() {
-    ctx.clearRect(0, 0, canvas.width, canvas.height); tick += 0.05;
-    const color = getThemeColor(), speed = state === 'thinking' ? 0.045 : (state === 'speaking' ? 0.025 : 0.008);
-    angle1 += speed; angle2 -= speed * 1.4; angleText += 0.004;
-    const grad = ctx.createRadialGradient(cx, cy, 10, cx, cy, 102);
-    grad.addColorStop(0, state === 'thinking' ? 'rgba(255,184,0,0.22)' : 'rgba(0,240,255,0.22)');
-    grad.addColorStop(0.7, 'rgba(3,16,28,0.68)'); grad.addColorStop(1, 'rgba(0,0,0,0)');
-    ctx.fillStyle = grad; ctx.beginPath(); ctx.arc(cx, cy, 104, 0, Math.PI * 2); ctx.fill();
-    ctx.save(); ctx.translate(cx, cy); ctx.rotate(angle1); ctx.strokeStyle = color; ctx.lineWidth = 2;
-    ctx.setLineDash([14, 7, 4, 7]); ctx.beginPath(); ctx.arc(0, 0, 98, 0, Math.PI * 2); ctx.stroke(); ctx.restore();
-    drawCurvedText(orbitalText, 85, angleText, color);
-    ctx.save(); ctx.translate(cx, cy); ctx.rotate(angle2); ctx.strokeStyle = color; ctx.lineWidth = 2.8; ctx.globalAlpha = 0.75;
-    for (let i = 0; i < 4; i++) { ctx.beginPath(); ctx.arc(0, 0, 70, i * Math.PI / 2, i * Math.PI / 2 + 0.9); ctx.stroke(); }
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    tick += 0.045;
+    smoothMic += (liveMic - smoothMic) * 0.22;
+
+    const pal = getMoodPalette();
+    const speed = state === 'thinking' ? 0.036 : (state === 'speaking' ? 0.022 : (state === 'listening' ? 0.018 : 0.007));
+    angle1 += speed;
+    angle2 -= speed * 1.35;
+
+    const breathe = Math.sin(tick * 0.85) * 3.5 + (state === 'listening' ? smoothMic * 14 : (state === 'speaking' ? Math.abs(Math.sin(tick * 3.4)) * 6 : 0));
+
+    // ১. নরম অ্যাম্বিয়েন্ট আভা (কোনো সাদা ফেটে যাওয়া বর্ডার ছাড়া)
+    const aura = ctx.createRadialGradient(cx, cy, 12, cx, cy, 98);
+    aura.addColorStop(0, pal.soft);
+    aura.addColorStop(0.58, 'rgba(15, 23, 42, 0.35)');
+    aura.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    ctx.fillStyle = aura;
+    ctx.beginPath(); ctx.arc(cx, cy, 98, 0, Math.PI * 2); ctx.fill();
+
+    // ২. বাইরের সূক্ষ্ম ডটেড রিং
+    ctx.save();
+    ctx.translate(cx, cy); ctx.rotate(angle1);
+    ctx.strokeStyle = pal.main; ctx.globalAlpha = 0.35; ctx.lineWidth = 1.4;
+    ctx.setLineDash([12, 10, 3, 10]);
+    ctx.beginPath(); ctx.arc(0, 0, 91, 0, Math.PI * 2); ctx.stroke();
     ctx.restore();
-    for (let i = 0; i < 40; i++) {
-      const a = (i / 40) * Math.PI * 2;
-      let amp = state === 'listening' ? (6 + liveMic * 20 + Math.abs(Math.sin(tick * 2.8 + i * 0.7)) * (4 + liveMic * 10))
-        : (state === 'speaking' ? (9 + Math.abs(Math.sin(tick * 3.8 + i * 0.9) * Math.cos(tick + i)) * 20)
-        : (state === 'thinking' ? (5 + ((Math.sin(tick * 4 - i * 0.4) + 1) * 6)) : (3.5 + Math.sin(tick + i * 0.5) * 2)));
-      ctx.strokeStyle = color; ctx.lineWidth = 2.1; ctx.globalAlpha = 0.85;
-      ctx.beginPath(); ctx.moveTo(cx + Math.cos(a) * 46, cy + Math.sin(a) * 46);
-      ctx.lineTo(cx + Math.cos(a) * (46 + amp), cy + Math.sin(a) * (46 + amp)); ctx.stroke();
+
+    // ৩. মাঝের ঘুরন্ত গ্লাস-আর্ক
+    ctx.save();
+    ctx.translate(cx, cy); ctx.rotate(angle2);
+    ctx.strokeStyle = pal.main; ctx.globalAlpha = 0.72; ctx.lineWidth = 2.4; ctx.lineCap = 'round';
+    for (let i = 0; i < 3; i++) {
+      ctx.beginPath();
+      ctx.arc(0, 0, 74, i * (Math.PI * 2 / 3), i * (Math.PI * 2 / 3) + 1.05);
+      ctx.stroke();
     }
-    ctx.save(); ctx.shadowColor = color; ctx.shadowBlur = 16; ctx.strokeStyle = '#fff'; ctx.lineWidth = 2;
-    ctx.beginPath(); ctx.arc(cx, cy, 34, 0, Math.PI * 2); ctx.stroke();
-    ctx.font = '900 12px Orbitron, sans-serif'; ctx.fillStyle = '#fff'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-    ctx.fillText('JARVIS', cx, cy - 5); ctx.font = '600 7.5px Orbitron, sans-serif'; ctx.fillStyle = color;
-    ctx.fillText('__OWNER__', cx, cy + 10); ctx.restore();
+    ctx.restore();
+
+    // ৪. জীবন্ত তরঙ্গ (Smooth Liquid Wave Ring)
+    ctx.save();
+    ctx.beginPath();
+    const pts = 72;
+    for (let i = 0; i <= pts; i++) {
+      const a = (i / pts) * Math.PI * 2;
+      let wave = Math.sin(a * 4 + tick * 1.4) * 2.2 + Math.cos(a * 3 - tick) * 1.6;
+      if (state === 'listening') wave += Math.sin(a * 7 + tick * 3.5) * (3 + smoothMic * 16);
+      else if (state === 'speaking') wave += Math.sin(a * 6 + tick * 4.2) * 5.5 + Math.cos(a * 9 - tick * 3) * 2.5;
+      else if (state === 'thinking') wave += Math.sin(a * 5 - tick * 3.8) * 4.5;
+      const r = 53 + breathe * 0.45 + wave;
+      const x = cx + Math.cos(a) * r, y = cy + Math.sin(a) * r;
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }
+    ctx.closePath();
+    ctx.strokeStyle = pal.main; ctx.lineWidth = 2.1; ctx.globalAlpha = 0.88;
+    ctx.shadowColor = pal.main; ctx.shadowBlur = 12;
+    ctx.stroke();
+    ctx.restore();
+
+    // ৫. ঘুরন্ত আলোর কণা
+    const mult = state === 'thinking' ? 2.6 : (state === 'speaking' ? 1.8 : 1.0);
+    sparks.forEach((sp) => {
+      sp.angle += sp.speed * mult;
+      const rr = sp.radius + Math.sin(tick + sp.phase) * 4;
+      const sx = cx + Math.cos(sp.angle) * rr;
+      const sy = cy + Math.sin(sp.angle) * rr;
+      ctx.save();
+      ctx.fillStyle = pal.pale;
+      ctx.globalAlpha = 0.35 + (Math.sin(tick * 2 + sp.phase) + 1) * 0.28;
+      ctx.beginPath(); ctx.arc(sx, sy, sp.size, 0, Math.PI * 2); ctx.fill();
+      ctx.restore();
+    });
+
+    // ৬. মাঝের কাঁচের কোর ও স্পষ্ট টাইপোগ্রাফি
+    ctx.save();
+    const coreGrad = ctx.createRadialGradient(cx - 10, cy - 12, 4, cx, cy, 40);
+    coreGrad.addColorStop(0, 'rgba(30, 41, 59, 0.96)');
+    coreGrad.addColorStop(1, 'rgba(9, 14, 26, 0.98)');
+    ctx.fillStyle = coreGrad;
+    ctx.beginPath(); ctx.arc(cx, cy, 38 + breathe * 0.18, 0, Math.PI * 2); ctx.fill();
+
+    ctx.shadowColor = pal.main; ctx.shadowBlur = 14;
+    ctx.strokeStyle = pal.main; ctx.lineWidth = 1.9;
+    ctx.beginPath(); ctx.arc(cx, cy, 38 + breathe * 0.18, 0, Math.PI * 2); ctx.stroke();
+
+    ctx.shadowBlur = 0;
+    ctx.font = '800 12px Orbitron, sans-serif'; ctx.fillStyle = '#f8fafc';
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText('JARVIS', cx, cy - 5);
+    ctx.font = '700 7.2px Orbitron, sans-serif'; ctx.fillStyle = pal.main;
+    ctx.fillText('__OWNER__', cx, cy + 10);
+    ctx.restore();
+
+    updateEqBars();
     requestAnimationFrame(render);
   }
   render();
+
+  function setMeter(id, pct) {
+    const el = document.getElementById(id);
+    if (!el) return;
+    const clamped = Math.max(4, Math.min(100, Number(pct) || 0));
+    el.style.width = clamped + '%';
+    el.style.background = clamped >= 85 ? '#ef4444' : (clamped >= 68 ? '#f59e0b' : '#38bdf8');
+  }
+
   function updateTelemetry(d) {
     document.getElementById('cpuVal').textContent = d.cpu + '%';
     document.getElementById('ramVal').textContent = d.ram + '%';
     document.getElementById('gpuTemp').textContent = d.gpu_temp;
     document.getElementById('vramVal').textContent = d.vram;
+    setMeter('cpuBar', d.cpu);
+    setMeter('ramBar', d.ram);
+    setMeter('gpuBar', d.gpu_temp_pct);
+    setMeter('vramBar', d.vram_pct);
   }
 </script>
 </body>
@@ -898,8 +1932,8 @@ class JarvisHUD(QMainWindow):
     def __init__(self):
         super().__init__()
         self.is_mini = False
-        self.full_size = (415, 555)
-        self.mini_size = (106, 106)
+        self.full_size = (420, 578)
+        self.mini_size = (228, 62)
         self.page_ready = False
         self.pending_js = []
 
@@ -925,6 +1959,7 @@ class JarvisHUD(QMainWindow):
         self.engine.route_badge_changed.connect(lambda b: self._run_js(f"setRouteBadge({json.dumps(b)});"))
         self.engine.wake_status_changed.connect(lambda w: self._run_js(f"setWakeStatus({json.dumps(w)});"))
         self.engine.chat_mode_changed.connect(lambda c: self._run_js(f"setChatMode({json.dumps(bool(c))});"))
+        self.engine.voice_changed.connect(lambda v: self._run_js(f"setVoiceGender({json.dumps(v)});"))
         self.engine.mic_level.connect(lambda l: self._run_js(f"setMicLevel({l:.3f});"))
         self.engine.confirm_requested.connect(lambda m: self._run_js(f"showConfirm({json.dumps(m)});"))
         self.engine.hide_hud_req.connect(lambda: self.setWindowOpacity(0.0))
@@ -943,7 +1978,8 @@ class JarvisHUD(QMainWindow):
         self.tray.setToolTip("JARVIS - Auntora Mark XIII")
         menu = QMenu()
         menu.addAction("Show / Hide HUD", self.toggle_visibility)
-        menu.addAction("Mini / Full Mode", self.toggle_mini)
+        menu.addAction("Dynamic Pill / Full Mode", self.toggle_mini)
+        menu.addAction("Switch Male / Female Voice", self.engine.toggle_voice_gender)
         menu.addAction("Toggle 'Jarvis' Wake Word", self.engine.toggle_wake_word)
         menu.addAction("Toggle Continuous Chat Mode", self.engine.toggle_chat_mode)
         menu.addSeparator()
@@ -962,6 +1998,8 @@ class JarvisHUD(QMainWindow):
 
     def _on_page_loaded(self, ok: bool):
         self.page_ready = True
+        init_gender = "female" if "Nabanita" in (self.engine.voice_name or "") else "male"
+        self.view.page().runJavaScript(f"setVoiceGender({json.dumps(init_gender)});")
         for js_code in self.pending_js[-25:]:
             self.view.page().runJavaScript(js_code)
         self.pending_js.clear()
@@ -973,6 +2011,7 @@ class JarvisHUD(QMainWindow):
             self.pending_js.append(js_code)
 
     def showEvent(self, event):
+        jarvis_fx.ensure_initialized()
         super().showEvent(event)
         try:
             pc_agent.focus_tracker.set_own_hwnd(int(self.winId()))
@@ -1019,6 +2058,8 @@ class JarvisHUD(QMainWindow):
             self.engine.toggle_wake_word()
         elif cmd == "TOGGLE_CHAT":
             self.engine.toggle_chat_mode()
+        elif cmd == "TOGGLE_VOICE":
+            self.engine.toggle_voice_gender()
         elif cmd == "MOVE":
             try:
                 dx_s, dy_s = payload.split(",")
@@ -1040,16 +2081,27 @@ class JarvisHUD(QMainWindow):
         cpu = int(psutil.cpu_percent(interval=None))
         ram = int(psutil.virtual_memory().percent)
         gpu_temp, vram = "--°C", "-- GB"
+        gpu_temp_pct, vram_pct = 0, 0
         if pc_agent.HAS_GPU and pc_agent.GPU_HANDLE is not None:
             try:
                 import pynvml
                 temp = pynvml.nvmlDeviceGetTemperature(pc_agent.GPU_HANDLE, pynvml.NVML_TEMPERATURE_GPU)
                 mem = pynvml.nvmlDeviceGetMemoryInfo(pc_agent.GPU_HANDLE)
                 gpu_temp = f"{temp}°C"
+                gpu_temp_pct = min(100, int(temp))
                 vram = f"{mem.used / (1024**3):.1f} GB"
+                vram_pct = min(100, int((mem.used / max(1, mem.total)) * 100))
             except Exception:
                 pass
-        self._run_js(f"updateTelemetry({json.dumps({'cpu': cpu, 'ram': ram, 'gpu_temp': gpu_temp, 'vram': vram})});")
+        payload = {
+            "cpu": cpu,
+            "ram": ram,
+            "gpu_temp": gpu_temp,
+            "gpu_temp_pct": gpu_temp_pct,
+            "vram": vram,
+            "vram_pct": vram_pct,
+        }
+        self._run_js(f"updateTelemetry({json.dumps(payload)});")
 
     def quit_app(self):
         self.engine.shutdown_flag = True

@@ -47,3 +47,15 @@ routines.json
 Thumbs.db
 .DS_Store*.pyc
 _patch_*.py
+
+# --- JARVIS Private & Heavy Files (Do NOT push) ---
+.env
+.venv/
+venv/
+__pycache__/
+*.pyc
+.jarvis_cache/
+models/
+credit_usage.json
+last_vision_som.jpg
+*.log
